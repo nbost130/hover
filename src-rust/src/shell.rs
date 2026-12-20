@@ -1167,6 +1167,7 @@ impl Desktop {
                     p.pixels = px && p.screen;
                 } else if !p.screen {
                     p.pixels = false;
+                    p.stuck_pixels = false;
                     p.thumbnails = false;
                 }
                 self.connections.write(rt, p)?;
@@ -1201,7 +1202,10 @@ impl Desktop {
             "hide" => {
                 hide(app, label);
             }
-            "stop" => rt.stop_task(),
+            "stop" => {
+                rt.stop_task();
+                self.voice.stopped();
+            }
             "resume" => {
                 ensure!(rt.resume(), "There is no paused run")
             }

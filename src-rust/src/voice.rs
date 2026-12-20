@@ -423,6 +423,17 @@ impl Voice {
             call.chat.lock().unwrap().heard();
         }
     }
+    /// The user pressed Stop. Between two tool calls no task is running to
+    /// notice it, so the next call has to.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    pub(crate) fn stopped(&self) {
+        if let Some(call) = self.call.lock().unwrap().as_ref() {
+            call.chat
+                .lock()
+                .unwrap()
+                .settled(&Err(anyhow::anyhow!("Stopped")));
+        }
+    }
     pub fn current(&self, id: &str) -> bool {
         self.call
             .lock()

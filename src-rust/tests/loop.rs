@@ -1264,19 +1264,47 @@ async fn only_reuse_an_early_layout_when_the_next_button_is_available() {
 
 #[tokio::test]
 async fn an_ordered_step_continues_in_the_window_the_last_one_opened() {
+    for thumbnails in [false, true] {
+        let lab = Lab::new(
+            TestWindow {
+                followup: Some("Preview"),
+                opens_window: true,
+                ..Default::default()
+            },
+            0,
+            false,
+        );
+        lab.rt.prefs.write().unwrap().thumbnails = thumbnails;
+        let goal = "Click Refresh Metrics, then click Preview.";
+        let v = lab.rt.run("seq".into(), goal.into(), Origin::Local).await;
+        assert_eq!(v.unwrap()["verified"], true);
+        assert_eq!(lab.count(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_direct_click_that_sends_is_not_repeated_by_the_next_call_without_a_yes() {
     let lab = Lab::new(
         TestWindow {
-            followup: Some("Preview"),
-            opens_window: true,
+            external: true,
             ..Default::default()
         },
         0,
         false,
     );
-    let goal = "Click Refresh Metrics, then click Preview.";
-    let v = lab.rt.run("seq".into(), goal.into(), Origin::Local).await;
-    assert_eq!(v.unwrap()["verified"], true);
-    assert_eq!(lab.count(), 2);
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let goal = "Click the requested control";
+    let _ = lab.rt.voice_turn(goal).await;
+    assert_eq!(lab.count(), 1);
+    // The same screen again, as if the first one had left no trace.
+    lab.d.writes.store(0, SeqCst);
+    let rt = lab.rt.clone();
+    let job = tokio::spawn(async move { rt.voice_turn(goal).await });
+    let card = lab.pending().await;
+    assert!(card.reason.contains("already did this"), "{}", card.reason);
+    lab.rt.respond(&card.nonce, false).unwrap();
+    assert!(job.await.unwrap().is_err());
+    assert_eq!(lab.count(), 0);
 }
 
 #[tokio::test]

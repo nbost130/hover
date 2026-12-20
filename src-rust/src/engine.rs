@@ -1271,37 +1271,47 @@ pub(crate) struct Chat {
     inspected_display: Option<u32>,
     workflows: VecDeque<(String, Workflow)>,
     workflow_ready: bool,
-    // Messages sent and steps left unconfirmed, so a retry asks first.
-    sent: VecDeque<(String, Instant)>,
+    // What was sent or deleted, and whether a click was seen to work, so a
+    // retry asks first.
+    sent: VecDeque<(String, Instant, bool)>,
     stopped: Option<Instant>,
     failures: (u32, Option<Instant>),
     // Calls in a row that ran out of time while still making progress.
     carried: u32,
+    // Where that task had got to.
+    resume: Option<agent::Progress>,
 }
 impl Chat {
     /// How long after something was sent the same thing counts as a repeat.
     const REPEAT: Duration = Duration::from_secs(600);
     /// The voice model can call again within a moment of a failure. A person
     /// who wants another try speaks first, which clears both limits.
-    const AFTER_STOP: Duration = Duration::from_secs(15);
-    const AFTER_FAILURE: Duration = Duration::from_secs(60);
+    const AFTER_STOP: Duration = Duration::from_secs(120);
+    const AFTER_FAILURE: Duration = Duration::from_secs(300);
     const TRIES: u32 = 4;
 
-    fn already_sent(&self, key: &str) -> bool {
-        self.sent
-            .iter()
-            .any(|(sent, at)| sent == key && at.elapsed() < Self::REPEAT)
+    /// A click that was seen to work is a repeat only until the user speaks:
+    /// "now delete the next one" presses the same button on purpose.
+    fn already_sent(&self, key: &str, voice: bool) -> bool {
+        self.sent.iter().any(|(sent, at, worked)| {
+            sent == key && at.elapsed() < Self::REPEAT && (voice || !worked)
+        })
     }
-    fn remember_sent(&mut self, key: &str) {
-        self.sent
-            .retain(|(sent, at)| sent != key && at.elapsed() < Self::REPEAT);
+    fn remember_sent(&mut self, key: &str, worked: bool) {
+        self.forget_sent(key);
         if self.sent.len() == 32 {
             self.sent.pop_front();
         }
-        self.sent.push_back((key.to_owned(), Instant::now()));
+        self.sent
+            .push_back((key.to_owned(), Instant::now(), worked));
+    }
+    fn forget_sent(&mut self, key: &str) {
+        self.sent
+            .retain(|(sent, at, _)| sent != key && at.elapsed() < Self::REPEAT);
     }
     /// The user spoke, so a new attempt is theirs.
     pub(crate) fn heard(&mut self) {
+        self.sent.retain(|(.., worked)| !worked);
         self.stopped = None;
         self.failures = (0, None);
         self.carried = 0;
@@ -1373,6 +1383,10 @@ pub struct Runtime {
     pub prefs: RwLock<Prefs>,
     pub dir: PathBuf,
     pub mode: Mutex<Mode>,
+    // The speech service waits 90 seconds for an answer. A long task hands over
+    // before that and carries on in the next call. A model call may start just
+    // before this and still has to fit.
+    pub hand_over: Mutex<Duration>,
     pub brain: Arc<dyn Brain>,
     pub sink: Sink,
     pending: Mutex<Option<Pending>>,
@@ -1415,6 +1429,7 @@ impl Runtime {
             pending: Mutex::new(None),
             recent: Mutex::new(VecDeque::new()),
             chat: Mutex::default(),
+            hand_over: Mutex::new(Duration::from_secs(45)),
             changed: Notify::new(),
             active: Mutex::new(None),
             stop_events: tokio::sync::watch::channel(()).0,
@@ -1914,6 +1929,11 @@ impl Runtime {
     pub(crate) async fn run_widget(&self, id: String, goal: String) -> Result<Value> {
         self.run_inner(id, goal, Origin::Local, None, true, None)
             .await
+    }
+    /// One desktop request of a voice call, for tests without a live call.
+    #[doc(hidden)]
+    pub async fn voice_turn(&self, goal: &str) -> Result<Value> {
+        self.voice_desktop(goal, &self.chat).await
     }
     pub(crate) async fn voice_desktop(&self, goal: &str, chat: &Mutex<Chat>) -> Result<Value> {
         self.run_inner(
@@ -3629,6 +3649,10 @@ impl Run<'_> {
                         *t += opened.elapsed();
                     }
                 }
+                let key = guard::commits(&action).then(|| agent::action_key(&before, &action));
+                if key.as_ref().is_some_and(|key| self.already_sent(key)) {
+                    self.ask_first(c, &f, &action, agent::SENT_BEFORE).await?;
+                }
                 self.ready().await?;
                 let started = Instant::now();
                 let dev = engine.device.clone();
@@ -3659,7 +3683,15 @@ impl Run<'_> {
                 let t = self.ticket;
                 let a = action.clone();
                 let start = Instant::now();
-                tokio::task::spawn_blocking(move || dev.dispatch(&raw, &a, &lock, t)).await??;
+                if let Some(key) = &key {
+                    self.remember_sent(key, false);
+                }
+                let sent =
+                    tokio::task::spawn_blocking(move || dev.dispatch(&raw, &a, &lock, t)).await?;
+                if let Err(error) = sent {
+                    self.forget_unsent(key.as_deref(), &action, &error);
+                    return Err(error);
+                }
                 f.clocks.dispatch = elapsed(start);
                 let start = Instant::now();
                 let mut feedback = None;
@@ -3696,7 +3728,7 @@ impl Run<'_> {
                         .await
                     {
                         Err(error)
-                            if watch_button
+                            if matches!(action.gesture, Gesture::Click | Gesture::Double)
                                 && !last
                                 && !guard::commits(&action)
                                 && error.to_string().starts_with("Input sent. Focus changed") =>
@@ -3785,6 +3817,9 @@ impl Run<'_> {
                 }
                 if verified {
                     verified_steps += 1;
+                    if let Some(key) = &key {
+                        self.remember_sent(key, true);
+                    }
                 }
                 if last && !verified {
                     self.log(
@@ -3908,6 +3943,18 @@ impl Run<'_> {
 #[cfg(test)]
 mod asset_tests {
     use super::*;
+    #[test]
+    fn a_click_that_worked_may_be_repeated_once_the_user_speaks() {
+        let mut chat = Chat::default();
+        chat.remember_sent("delete", true);
+        chat.remember_sent("unclear", false);
+        assert!(chat.already_sent("delete", true) && !chat.already_sent("delete", false));
+        chat.heard();
+        assert!(!chat.already_sent("delete", true));
+        assert!(chat.already_sent("unclear", true) && chat.already_sent("unclear", false));
+        chat.forget_sent("unclear");
+        assert!(!chat.already_sent("unclear", true));
+    }
     #[test]
     fn the_voice_model_cannot_retry_after_stop_or_forever() {
         let failed = || Err(anyhow::anyhow!("No visible control matched"));

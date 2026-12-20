@@ -406,6 +406,11 @@ pub trait DesktopDriver: Send + Sync + 'static {
     }
     fn permissions_page(&self, kind: &str) -> Result<()>;
     fn observe(&self, pixels: bool) -> Result<Frame>;
+    /// A picture of the display this window is on, with the text in it. Windows
+    /// that may be private are left out. Only for finding the way.
+    fn screen(&self, _near: &WindowInfo) -> Result<Frame> {
+        anyhow::bail!("A picture of the whole screen is available on macOS")
+    }
     fn displays(&self, _list_windows: bool) -> Result<Vec<Display>> {
         anyhow::bail!("Display targeting is available on macOS")
     }

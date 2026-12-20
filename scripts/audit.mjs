@@ -83,6 +83,7 @@ const fixtures = (opts = 'light') => {
       thumbnails: false,
       screen: false,
       pixels: false,
+      stuck_pixels: false,
       onboarded: false,
       workspace: false,
       embedding: false,

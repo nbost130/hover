@@ -281,6 +281,8 @@ pub struct Prefs {
     pub incognito_shield: bool,
     pub client_yolo: bool,
     pub pixels: bool,
+    /// A picture only when names and text were not enough to go on.
+    pub stuck_pixels: bool,
     pub thumbnails: bool,
     pub codex_profile: String,
     pub claude_profile: String,
@@ -325,6 +327,7 @@ impl Default for Prefs {
             incognito_shield: true,
             client_yolo: false,
             pixels: false,
+            stuck_pixels: false,
             thumbnails: false,
             codex_profile: String::new(),
             claude_profile: String::new(),

@@ -280,8 +280,12 @@ static NSDictionary *displayTop(CGDirectDisplayID display) {
     RDDisplaySnapshot snap = display ? captureDisplays() : (RDDisplaySnapshot){0};
     NSArray *windows = visibleWindows();
     for (NSDictionary *d in windows) {
-        if (windowInfo(d) && (!display || displayForRectCached(windowRect(d), &snap) == display))
-            return windowInfo(behindPopup(d, windows));
+        if (!windowInfo(d) || (display && displayForRectCached(windowRect(d), &snap) != display))
+            continue;
+        NSDictionary *used = behindPopup(d, windows);
+        // The window behind a popup can be on another display.
+        BOOL here = !display || displayForRectCached(windowRect(used), &snap) == display;
+        return windowInfo(here ? used : d);
     }
     return nil;
 }
@@ -1294,6 +1298,9 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
         // text inside it. Without a name the row could not be chosen at all.
         BOOL unnamedRow = NO;
         NSUInteger rowDepth = 0;
+        // The part of the window the current list or page is shown in.
+        CGRect clip = bounds;
+        NSUInteger clipDepth = 0;
         // Switches and menus are often unnamed, with their name on the same line.
         NSMutableArray *unnamed = [NSMutableArray new];
         static NSSet *valued;
@@ -1374,14 +1381,22 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             }
             BOOL enabled = !([v[7] isKindOfClass:NSNumber.class] && ![v[7] boolValue]);
             // Everything inside a row is read before the stack shrinks below
-            // where it was when the row was taken off it.
+            // where it was when the row was taken off it. The same goes for a list.
+            if (stack.count < clipDepth) {
+                clip = bounds;
+                clipDepth = 0;
+            }
+            if ([role isEqual:@"AXScrollArea"] && visible) {
+                clip = CGRectIntersection(bounds, r);
+                clipDepth = stack.count;
+            }
             if ([role isEqual:@"AXRow"]) {
                 unnamedRow = visible && enabled && !label.length;
                 rowDepth = stack.count;
             } else if (stack.count < rowDepth)
                 unnamedRow = NO;
             else if (unnamedRow && [role isEqual:@"AXStaticText"] && label.length &&
-                     CGRectContainsPoint(bounds, CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r)))) {
+                     CGRectContainsPoint(clip, CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r)))) {
                 // Aim at the name. The middle of a half-hidden row may be covered.
                 if (targets.count < 240)
                     [targets addObject:@{
@@ -1441,6 +1456,14 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                     continue;
                 nearest = x;
                 name = span[@"text"];
+            }
+            // A name belongs to the first switch after it, not to the next column.
+            for (NSDictionary *other in unnamed) {
+                NSDictionary *place = other[@"rect"];
+                double x = [place[@"x"] doubleValue], y = [place[@"y"] doubleValue];
+                if (other != item && x > nearest && x < left && middle >= y &&
+                    middle <= y + [place[@"h"] doubleValue])
+                    name = nil;
             }
             if (name.length && targets.count < 240)
                 [targets addObject:@{
@@ -1659,13 +1682,10 @@ static SCWindow *findWindow(CGWindowID wid) API_AVAILABLE(macos(14.0)) {
     }
 }
 // A window that cannot be captured by itself is still on the screen. Capture
-// its place there, showing only the app that owns it, so nothing from another
-// app and no private window of one can appear in the picture.
-static id screenRegion(CGWindowID wid, CGRect place, SCStreamConfiguration *config) API_AVAILABLE(macos(14.0)) {
-    pid_t pid = 0;
-    for (NSDictionary *d in visibleWindows())
-        if ([d[(id)kCGWindowNumber] unsignedIntValue] == wid) pid = [d[(id)kCGWindowOwnerPID] intValue];
-    if (!pid || pid == getpid()) return nil;
+// its place there with only the approved windows drawn. A window that is not
+// on the list, such as a private one of the same app, is never in the picture.
+static id screenRegion(NSSet<NSNumber *> *approved, CGRect place, SCStreamConfiguration *config)
+    API_AVAILABLE(macos(14.0)) {
     CGDirectDisplayID display = displayForRect(place);
     dispatch_semaphore_t ready = dispatch_semaphore_create(0);
     __block id result = nil;
@@ -1676,15 +1696,15 @@ static id screenRegion(CGWindowID wid, CGRect place, SCStreamConfiguration *conf
         (void)err;
         SCDisplay *screen = nil;
         for (SCDisplay *d in content.displays) if (d.displayID == display) screen = d;
-        SCRunningApplication *owner = nil;
-        for (SCRunningApplication *a in content.applications) if (a.processID == pid) owner = a;
-        if (!screen || !owner) {
+        NSMutableArray<SCWindow *> *windows = [NSMutableArray new];
+        for (SCWindow *w in content.windows)
+            if ([approved containsObject:@(w.windowID)] && w.owningApplication.processID != getpid())
+                [windows addObject:w];
+        if (!screen || !windows.count) {
             dispatch_semaphore_signal(ready);
             return;
         }
-        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:screen
-                                                     includingApplications:@[ owner ]
-                                                          exceptingWindows:@[]];
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:screen includingWindows:windows];
         config.sourceRect = CGRectOffset(place, -screen.frame.origin.x, -screen.frame.origin.y);
         [SCScreenshotManager captureImageWithFilter:filter
                                       configuration:config
@@ -1711,6 +1731,69 @@ static NSString *cgImageDigest(CGImageRef image) {
     }
     hex[CC_SHA256_DIGEST_LENGTH * 2] = 0;
     return [NSString stringWithUTF8String:hex];
+}
+static char *picture(CGImageRef image, CGRect place, bool ocr, bool needJpeg) {
+    NSMutableArray *words = [NSMutableArray new];
+    if (ocr) {
+        VNRecognizeTextRequest *req = [VNRecognizeTextRequest new];
+        req.recognitionLevel = VNRequestTextRecognitionLevelFast;
+        req.usesLanguageCorrection = NO;
+        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image
+                                                                                options:@{}];
+        if ([handler performRequests:@[ req ] error:nil]) {
+            for (VNRecognizedTextObservation *v in req.results) {
+                VNRecognizedText *text = [v topCandidates:1].firstObject;
+                if (!text.string.length || text.confidence < .24)
+                    continue;
+                CGRect b = v.boundingBox;
+                CGRect r = CGRectMake(place.origin.x + b.origin.x * place.size.width,
+                                      place.origin.y + (1 - CGRectGetMaxY(b)) * place.size.height,
+                                      b.size.width * place.size.width, b.size.height * place.size.height);
+                [words addObject:@{@"role" : @"ocr", @"label" : text.string, @"rect" : box(r)}];
+            }
+        }
+    }
+    if (!needJpeg) {
+        return encoded(@{@"jpeg" : @"", @"digest" : cgImageDigest(image), @"words" : words});
+    }
+    NSMutableData *data = [NSMutableData new];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data,
+                                                                  CFSTR("public.jpeg"), 1, NULL);
+    if (!dest)
+        return NULL;
+    CGImageDestinationAddImage(
+        dest, image,
+        (__bridge CFDictionaryRef)
+            @{(id)kCGImageDestinationLossyCompressionQuality : @.62});
+    BOOL ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    if (!ok)
+        return NULL;
+    return encoded(@{@"jpeg" : [data base64EncodedStringWithOptions:0], @"digest" : @"", @"words" : words});
+}
+// The whole display, with only the windows on the list drawn. The desktop, the
+// menu bar, notifications and Hover itself are left out.
+char *rd_screen(const unsigned int *windows, int count, double x, double y, double w, double h) {
+    @autoreleasepool {
+        if (count < 1 || !CGPreflightScreenCaptureAccess())
+            return NULL;
+        if (@available(macOS 14.0, *)) {
+            CGRect place = CGDisplayBounds(displayForRect(CGRectMake(x, y, w, h)));
+            if (CGRectIsEmpty(place))
+                return NULL;
+            NSMutableSet *approved = [NSMutableSet new];
+            for (int i = 0; i < count; i++) [approved addObject:@(windows[i])];
+            SCStreamConfiguration *config = [SCStreamConfiguration new];
+            double scale = MIN(1., 1560. / MAX(place.size.width, place.size.height));
+            config.width = (size_t)round(place.size.width * scale);
+            config.height = (size_t)round(place.size.height * scale);
+            config.showsCursor = NO;
+            config.scalesToFit = YES;
+            id image = screenRegion(approved, place, config);
+            return image ? picture((__bridge CGImageRef)image, place, true, true) : NULL;
+        }
+        return NULL;
+    }
 }
 char *rd_capture(unsigned int wid, double x, double y, double w, double h, bool ocr, bool needJpeg) {
     @autoreleasepool {
@@ -1749,46 +1832,10 @@ char *rd_capture(unsigned int wid, double x, double y, double w, double h, bool 
                     return NULL;
             }
             if (!owner)
-                owner = screenRegion(wid, CGRectMake(x, y, w, h), config);
+                owner = screenRegion([NSSet setWithObject:@(wid)], CGRectMake(x, y, w, h), config);
             if (!owner)
                 return NULL;
-            CGImageRef image = (__bridge CGImageRef)owner;
-            NSMutableArray *words = [NSMutableArray new];
-            if (ocr) {
-                VNRecognizeTextRequest *req = [VNRecognizeTextRequest new];
-                req.recognitionLevel = VNRequestTextRecognitionLevelFast;
-                req.usesLanguageCorrection = NO;
-                VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image
-                                                                                        options:@{}];
-                if ([handler performRequests:@[ req ] error:nil]) {
-                    for (VNRecognizedTextObservation *v in req.results) {
-                        VNRecognizedText *text = [v topCandidates:1].firstObject;
-                        if (!text.string.length || text.confidence < .24)
-                            continue;
-                        CGRect b = v.boundingBox;
-                        CGRect r = CGRectMake(x + b.origin.x * w, y + (1 - CGRectGetMaxY(b)) * h,
-                                              b.size.width * w, b.size.height * h);
-                        [words addObject:@{@"role" : @"ocr", @"label" : text.string, @"rect" : box(r)}];
-                    }
-                }
-            }
-            if (!needJpeg) {
-                return encoded(@{@"jpeg" : @"", @"digest" : cgImageDigest(image), @"words" : words});
-            }
-            NSMutableData *data = [NSMutableData new];
-            CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data,
-                                                                          CFSTR("public.jpeg"), 1, NULL);
-            if (!dest)
-                return NULL;
-            CGImageDestinationAddImage(
-                dest, image,
-                (__bridge CFDictionaryRef)
-                    @{(id)kCGImageDestinationLossyCompressionQuality : @.62});
-            BOOL ok = CGImageDestinationFinalize(dest);
-            CFRelease(dest);
-            if (!ok)
-                return NULL;
-            return encoded(@{@"jpeg" : [data base64EncodedStringWithOptions:0], @"digest" : @"", @"words" : words});
+            return picture((__bridge CGImageRef)owner, CGRectMake(x, y, w, h), ocr, needJpeg);
         }
         return NULL;
     }
@@ -2070,6 +2117,15 @@ static CGRect openWindow(int pid, unsigned int wid) {
             return windowRect(d);
     return CGRectNull;
 }
+// Accessibility tells windows apart only by their place. When two windows of
+// one app share it, only the one in front can be the one meant.
+static bool onlyWindowHere(int pid, unsigned int wid, CGRect place) {
+    for (NSDictionary *d in visibleWindows())
+        if ([d[(id)kCGWindowNumber] unsignedIntValue] != wid && [d[(id)kCGWindowOwnerPID] intValue] == pid &&
+            windowInfo(d) && closeRects(windowRect(d), place))
+            return [top()[@"id"] unsignedIntValue] == wid;
+    return true;
+}
 bool rd_window_open(int pid, unsigned int wid) {
     @autoreleasepool {
         return !CGRectIsNull(openWindow(pid, wid));
@@ -2085,7 +2141,8 @@ bool rd_close_window(int pid, unsigned int wid) {
         AXUIElementSetMessagingTimeout(app, 0.25);
         id window = attribute(app, @"AXFocusedWindow");
         CFRelease(app);
-        if (!window || !closeRects(axBounds((__bridge AXUIElementRef)window), place))
+        if (!window || !closeRects(axBounds((__bridge AXUIElementRef)window), place) ||
+            !onlyWindowHere(pid, wid, place))
             return false;
         id button = attribute((__bridge AXUIElementRef)window, @"AXCloseButton");
         // Closing can open a question and answer late. The check afterwards decides.
@@ -2125,15 +2182,17 @@ bool rd_text_focus(int pid, unsigned int wid, double x, double y) {
         if ([validText(arr[0]) isEqualToString:@"AXSecureTextField"])
             return false;
         if (CFGetTypeID((__bridge CFTypeRef)arr[4]) == AXUIElementGetTypeID()) {
-            if (!closeRects(axBounds((__bridge AXUIElementRef)arr[4]), openWindow(pid, wid)))
+            CGRect place = openWindow(pid, wid);
+            if (!closeRects(axBounds((__bridge AXUIElementRef)arr[4]), place) || !onlyWindowHere(pid, wid, place))
                 return false;
         } else if ([top()[@"id"] unsignedIntValue] != wid)
             return false;
         NSString *role = validText(arr[1]);
         CGRect r = boundsOf(arr[2], arr[3]);
-        // A field can grow or shift a little once it has the focus.
+        // A field can shift a little once it has the focus. Keep this below the
+        // distance from the middle of one field to the edge of the next.
         if ([textRoles containsObject:role])
-            return CGRectContainsPoint(CGRectInset(r, -24, -24), CGPointMake(x, y));
+            return CGRectContainsPoint(CGRectInset(r, -10, -10), CGPointMake(x, y));
         if ([groupRoles containsObject:role]) {
             return r.size.width > 1 && r.size.height > 1 && CGRectContainsPoint(r, CGPointMake(x, y));
         }

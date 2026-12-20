@@ -48,6 +48,7 @@ extern "C" {
         ocr: bool,
         need_jpeg: bool,
     ) -> *mut c_char;
+    fn rd_screen(windows: *const u32, count: i32, x: f64, y: f64, w: f64, h: f64) -> *mut c_char;
     fn rd_mouse(kind: i32, x: f64, y: f64, count: i32) -> bool;
     fn rd_key(code: i32, command: bool, value: *const u16, length: i32) -> bool;
     fn rd_open_url(url: *const c_char, app: *const c_char, background: bool) -> bool;
@@ -436,6 +437,43 @@ impl DesktopDriver for Native {
     }
     fn observe(&self, pixels: bool) -> Result<Frame> {
         self.read_window(pixels, None)
+    }
+    fn screen(&self, near: &WindowInfo) -> Result<Frame> {
+        let here = self
+            .displays(true)?
+            .into_iter()
+            .find(|d| d.windows.iter().any(|w| same_window(w, near)))
+            .context("That window is no longer on a display")?;
+        // Only listed windows are drawn. Another browser window could be a
+        // private one that does not say so, so those are never listed.
+        let shown = here
+            .windows
+            .iter()
+            .filter(|w| {
+                same_window(w, near)
+                    || !(private_window(w)
+                        || (incognito_shield_enabled() && crate::navigation::is_browser(&w.app)))
+            })
+            .map(|w| w.id as u32)
+            .collect::<Vec<_>>();
+        let b = near.bounds;
+        let picture: Pixels =
+            decode(unsafe { rd_screen(shown.as_ptr(), shown.len() as i32, b.x, b.y, b.w, b.h) })
+                .context("The screen could not be captured")?;
+        Ok(Frame {
+            window: near.clone(),
+            source: "Whole screen".into(),
+            jpeg: picture.jpeg,
+            spans: picture
+                .words
+                .into_iter()
+                .map(|word| Span {
+                    text: word.label,
+                    rect: word.rect,
+                })
+                .collect(),
+            ..Default::default()
+        })
     }
     fn observe_display(&self, display: u32, pixels: bool) -> Result<Frame> {
         self.read_window(pixels, Some(display))
@@ -1044,23 +1082,24 @@ impl DesktopDriver for Native {
                         "Typing destination changed"
                     );
                     let mut batch = Vec::with_capacity(16);
-                    let mut sent_chars = 0usize;
+                    // Check the field again before every batch after the first.
+                    let mut checked = true;
+                    let mut send_batch = |batch: &[u16]| {
+                        ensure!(
+                            std::mem::take(&mut checked) || focused(),
+                            "Typing stopped partway because the text field lost focus"
+                        );
+                        key(0, false, batch)
+                    };
                     for ch in text.chars() {
                         if batch.len() + ch.len_utf16() > 16 {
-                            key(0, false, &batch)?;
+                            send_batch(&batch)?;
                             batch.clear();
-                            sent_chars += 16;
-                            if sent_chars.is_multiple_of(64) {
-                                ensure!(
-                                    focused(),
-                                    "Typing stopped partway because the text field lost focus"
-                                );
-                            }
                         }
                         batch.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
                     }
                     if !batch.is_empty() {
-                        key(0, false, &batch)?;
+                        send_batch(&batch)?;
                     }
                     if *submit {
                         thread::sleep(Duration::from_millis(18));
