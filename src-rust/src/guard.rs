@@ -213,6 +213,7 @@ impl Redactor {
         for t in &mut f.targets {
             self.display_in_place(&mut t.label);
             self.display_in_place(&mut t.context);
+            self.display_in_place(&mut t.state);
             self.display_in_place(&mut t.role);
         }
         for span in &mut f.spans {
@@ -446,6 +447,10 @@ fn page_title(f: &Frame) -> String {
     static UNREAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\(\d+\+?\)\s*").unwrap());
     steady(&UNREAD.replace(&f.window.title, ""))
 }
+/// The page or conversation a window shows.
+pub fn place(f: &Frame) -> String {
+    signature((page_title(f), &f.x_page.url))
+}
 pub fn same_page(a: &Frame, b: &Frame) -> bool {
     a.window.id == b.window.id
         && a.window.pid == b.window.pid
@@ -463,6 +468,7 @@ pub fn calm(f: &Frame) -> String {
                 &t.role,
                 steady(&t.label),
                 steady(&t.context),
+                &t.state,
                 t.rect,
                 t.editable,
             )
@@ -591,6 +597,8 @@ pub fn still_there(before: &Frame, after: &Frame, action: &Action) -> bool {
                         | "reload"
                         | "copy"
                         | "select_all"
+                        | "close_window"
+                        | "quit_app"
                 ) =>
             {
                 true
@@ -631,6 +639,48 @@ pub fn still_there(before: &Frame, after: &Frame, action: &Action) -> bool {
 /// another person.
 pub fn looks_up(t: &Target) -> bool {
     is_search_field(t) || is_address_bar(t)
+}
+/// The switch, box or menu that was used now shows something else.
+pub fn switched(before: &Frame, after: &Frame, target: &Target) -> Option<String> {
+    let now = after
+        .targets
+        .iter()
+        .find(|t| t.role == target.role && t.label == target.label && t.rect == target.rect)?;
+    (!now.state.is_empty()
+        && now.state != target.state
+        && before.window.id == after.window.id
+        && before.window.pid == after.window.pid)
+        .then(|| format!("Now {}", now.state))
+}
+/// Whether pressing Delete, Remove or similar took something off the screen.
+/// Nothing but removal makes a named row, button or line disappear while the
+/// same control is still there.
+pub fn removed(before: &Frame, after: &Frame, target: &Target) -> bool {
+    static REMOVES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:delete|remove|erase|trash|discard|archive)\b").unwrap()
+    });
+    let names = |f: &Frame| {
+        f.targets
+            .iter()
+            .filter(|t| !t.editable && t.label != target.label)
+            .map(|t| steady(&t.label))
+            .filter(|name| !name.is_empty())
+            .collect::<Vec<_>>()
+    };
+    let (old, new) = (names(before), names(after));
+    REMOVES.is_match(&target.label)
+        && new.len() < old.len()
+        && new.iter().all(|name| old.contains(name))
+}
+/// The screen is asking a question that can still be answered with no.
+pub fn asks(f: &Frame) -> bool {
+    f.targets.iter().any(|t| {
+        t.is_button_or_link()
+            && matches!(
+                t.label.trim().to_lowercase().as_str(),
+                "cancel" | "don't save" | "don’t save" | "keep" | "no"
+            )
+    })
 }
 /// Whether an action can send, delete or otherwise settle something. If its
 /// result is unknown, nothing else may be sent to that window.

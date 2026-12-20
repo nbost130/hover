@@ -34,6 +34,8 @@ struct TestWindow {
     protected_after: bool,
     followup: Option<&'static str>,
     loading_frame: bool,
+    /// The first input opens another window of the same app.
+    opens_window: bool,
 }
 impl DesktopDriver for TestWindow {
     fn supports(&self) -> reflexdesk::platform::Capabilities {
@@ -96,6 +98,10 @@ impl DesktopDriver for TestWindow {
         }
         if sent && self.transient_focus && read >= 2 {
             f.window.id += 1;
+        }
+        if sent && self.opens_window {
+            f.window.id += 1;
+            f.window.title = "Details".into();
         }
         if sent && self.protected_after {
             f.restricted = true;
@@ -1254,6 +1260,23 @@ async fn only_reuse_an_early_layout_when_the_next_button_is_available() {
             3 + usize::from(loading_frame)
         );
     }
+}
+
+#[tokio::test]
+async fn an_ordered_step_continues_in_the_window_the_last_one_opened() {
+    let lab = Lab::new(
+        TestWindow {
+            followup: Some("Preview"),
+            opens_window: true,
+            ..Default::default()
+        },
+        0,
+        false,
+    );
+    let goal = "Click Refresh Metrics, then click Preview.";
+    let v = lab.rt.run("seq".into(), goal.into(), Origin::Local).await;
+    assert_eq!(v.unwrap()["verified"], true);
+    assert_eq!(lab.count(), 2);
 }
 
 #[tokio::test]

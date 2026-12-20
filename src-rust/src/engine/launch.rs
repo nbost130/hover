@@ -77,6 +77,7 @@ impl Run<'_> {
             model: if explicit { "local" } else { "planner" }.into(),
         };
         let start = Instant::now();
+        let mut reviewed = false;
         let mut verdict = guard::judge_with(
             origin_frame.unwrap_or(&frame),
             &step,
@@ -145,6 +146,7 @@ impl Run<'_> {
                     None,
                 )?;
                 self.review(card).await?;
+                reviewed = true;
                 self.tick = Some(Instant::now());
             }
             Verdict::Allow => {}
@@ -228,10 +230,15 @@ impl Run<'_> {
             let same =
                 latest.window.id == before.window.id && latest.window.pid == before.window.pid;
             ensure!(
-                same && !latest.restricted
+                (same || !reviewed)
+                    && !latest.restricted
                     && !guard::private_frame(&latest)
                     && guard::injection_region(&latest).is_none(),
                 "The source window changed. No destination opened."
+            );
+            ensure!(
+                same,
+                "Another window came to the front first. No destination opened."
             );
         }
         let started = Instant::now();

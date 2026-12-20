@@ -359,7 +359,33 @@ pub(crate) fn covers(
         && other.y + other.h > target.y
 }
 
+/// Some input had already been sent when this failed, so the same step must
+/// not simply be sent again.
+#[derive(Debug)]
+pub struct Partial {
+    /// Keys were pressed, not only the click that focuses a field.
+    pub typed: bool,
+    why: String,
+}
+impl Partial {
+    pub fn new(typed: bool, error: &anyhow::Error) -> Self {
+        Self {
+            typed,
+            why: error.to_string(),
+        }
+    }
+}
+impl std::fmt::Display for Partial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+impl std::error::Error for Partial {}
 pub trait DesktopDriver: Send + Sync + 'static {
+    /// Whether this window still exists, when the driver can tell.
+    fn window_open(&self, _: &WindowInfo) -> Option<bool> {
+        None
+    }
     /// What this driver can do. Test drivers override it to model another host.
     fn supports(&self) -> Capabilities {
         capabilities()

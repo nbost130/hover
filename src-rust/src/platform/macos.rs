@@ -32,7 +32,9 @@ extern "C" {
     fn rd_listen(handler: extern "C" fn(bool));
     fn rd_focus(pid: i32, wid: u32) -> bool;
     fn rd_grok_prompt(pid: i32, chars: *const u16, count: i32, insert: bool) -> i32;
-    fn rd_text_focus(pid: i32, x: f64, y: f64) -> bool;
+    fn rd_text_focus(pid: i32, wid: u32, x: f64, y: f64) -> bool;
+    fn rd_window_open(pid: i32, wid: u32) -> bool;
+    fn rd_close_window(pid: i32, wid: u32) -> bool;
     fn rd_hit(pid: i32, wid: u32, x: f64, y: f64) -> i32;
     fn rd_post_info(pid: i32) -> *mut c_char;
     fn rd_window_private(pid: i32, x: f64, y: f64, w: f64, h: f64) -> bool;
@@ -109,7 +111,15 @@ fn capture(win: &WindowInfo, ocr: bool, need_jpeg: bool) -> Result<(Pixels, f64)
     let b = win.bounds;
     let now = Instant::now();
     let data = decode(unsafe { rd_capture(win.id as u32, b.x, b.y, b.w, b.h, ocr, need_jpeg) })
-        .context("Screen capture unavailable. Check Screen Recording permission.")?;
+        .with_context(|| {
+            // A window that just closed, or a popup, cannot be captured either.
+            // Blame the permission only when macOS says it is missing.
+            if unsafe { rd_permissions() } & 1 == 0 {
+                "Screen capture unavailable. Check Screen Recording permission."
+            } else {
+                "That window closed or is still opening, so it could not be read."
+            }
+        })?;
     Ok((data, elapsed(now)))
 }
 fn tree(win: &WindowInfo) -> (Tree, f64) {
@@ -474,6 +484,9 @@ impl DesktopDriver for Native {
             }
         });
         Ok(())
+    }
+    fn window_open(&self, win: &WindowInfo) -> Option<bool> {
+        Some(unsafe { rd_window_open(win.pid as i32, win.id as u32) })
     }
     fn focus(&self, win: &WindowInfo) -> Result<()> {
         ensure!(
@@ -852,11 +865,15 @@ impl DesktopDriver for Native {
             5 => bail!("A different app is covering this control"),
             _ => bail!("No visible window at the target"),
         }
+        // What has been sent so far. After the first event a failure is no
+        // longer "nothing happened".
+        let (moved, typed) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
         let mouse = |kind, x, y, n| -> Result<()> {
             if kind != 1 {
                 check()?;
             }
             ensure!(unsafe { rd_mouse(kind, x, y, n) }, "Pointer event failed");
+            moved.set(true);
             Ok(())
         };
         let click = |n| -> Result<()> {
@@ -869,177 +886,202 @@ impl DesktopDriver for Native {
                 unsafe { rd_key(code, cmd, text.as_ptr(), text.len() as i32) },
                 "Key event failed"
             );
+            typed.set(true);
             Ok(())
         };
-        match &action.gesture {
-            Gesture::Click => click(1)?,
-            Gesture::Double => {
-                click(1)?;
-                thread::sleep(Duration::from_millis(20));
-                click(2)?;
-            }
-            Gesture::Scroll { lines } => mouse(3, x, y, *lines)?,
-            Gesture::Drag { to } => {
-                let (a, b) = to.center();
-                ensure!(
-                    unsafe { rd_hit(win.pid as i32, win.id as u32, a, b) } == 0,
-                    "Drop zone covered"
-                );
-                mouse(0, x, y, 1)?;
-                let dist = ((a - x).hypot(b - y)).round() as usize;
-                let steps = (dist / 80).clamp(5, 10);
-                let mut last = (x, y);
-                for i in 1..=steps {
-                    let f = i as f64 / steps as f64;
-                    let next = (x + (a - x) * f, y + (b - y) * f);
-                    if mouse(2, next.0, next.1, 1).is_err() {
-                        break;
-                    }
-                    last = next;
-                    thread::sleep(Duration::from_millis(4));
+        let send = || -> Result<()> {
+            match &action.gesture {
+                Gesture::Click => click(1)?,
+                Gesture::Double => {
+                    click(1)?;
+                    thread::sleep(Duration::from_millis(20));
+                    click(2)?;
                 }
-                mouse(1, last.0, last.1, 1)?;
-                check()?;
-            }
-            Gesture::Enter => key(36, false, &[])?,
-            Gesture::Shortcut { key: k } => {
-                let (code, cmd) = match k.as_str() {
-                    "find" => (3, true),
-                    "select_all" => (0, true),
-                    "copy" => (8, true),
-                    "paste" => (9, true),
-                    "undo" => (6, true),
-                    "save" => (1, true),
-                    "address_bar" => (37, true),
-                    "new_tab" => (17, true),
-                    "close_tab" => (13, true),
-                    "reload" => (15, true),
-                    "back" => (33, true),
-                    "forward" => (30, true),
-                    "tab" => (48, false),
-                    "escape" => (53, false),
-                    "enter" => (36, false),
-                    "backspace" => (51, false),
-                    "space" => (49, false),
-                    "up" => (126, false),
-                    "down" => (125, false),
-                    "left" => (123, false),
-                    "right" => (124, false),
-                    _ => bail!("Unknown shortcut"),
-                };
-                key(code, cmd, &[])?;
-            }
-            Gesture::Type { text, submit } => {
-                click(1)?;
-                if action.target.role == "GrokComposer" {
-                    thread::sleep(Duration::from_millis(25));
+                Gesture::Scroll { lines } => mouse(3, x, y, *lines)?,
+                Gesture::Drag { to } => {
+                    let (a, b) = to.center();
+                    ensure!(
+                        unsafe { rd_hit(win.pid as i32, win.id as u32, a, b) } == 0,
+                        "Drop zone covered"
+                    );
+                    mouse(0, x, y, 1)?;
+                    let dist = ((a - x).hypot(b - y)).round() as usize;
+                    let steps = (dist / 80).clamp(5, 10);
+                    let mut last = (x, y);
+                    for i in 1..=steps {
+                        let f = i as f64 / steps as f64;
+                        let next = (x + (a - x) * f, y + (b - y) * f);
+                        if mouse(2, next.0, next.1, 1).is_err() {
+                            break;
+                        }
+                        last = next;
+                        thread::sleep(Duration::from_millis(4));
+                    }
+                    mouse(1, last.0, last.1, 1)?;
+                    check()?;
+                }
+                Gesture::Enter => key(36, false, &[])?,
+                // Command-W closes only the active tab, so use the window's own button.
+                Gesture::Shortcut { key } if key == "close_window" => {
+                    check()?;
+                    ensure!(
+                        unsafe { rd_close_window(win.pid as i32, win.id as u32) },
+                        "This window has no close button"
+                    );
+                }
+                Gesture::Shortcut { key: k } => {
+                    let (code, cmd) = match k.as_str() {
+                        "find" => (3, true),
+                        "select_all" => (0, true),
+                        "copy" => (8, true),
+                        "paste" => (9, true),
+                        "undo" => (6, true),
+                        "save" => (1, true),
+                        "address_bar" => (37, true),
+                        "new_tab" => (17, true),
+                        "close_tab" => (13, true),
+                        "quit_app" => (12, true),
+                        "reload" => (15, true),
+                        "back" => (33, true),
+                        "forward" => (30, true),
+                        "tab" => (48, false),
+                        "escape" => (53, false),
+                        "enter" => (36, false),
+                        "backspace" => (51, false),
+                        "space" => (49, false),
+                        "up" => (126, false),
+                        "down" => (125, false),
+                        "left" => (123, false),
+                        "right" => (124, false),
+                        _ => bail!("Unknown shortcut"),
+                    };
+                    key(code, cmd, &[])?;
+                }
+                Gesture::Type { text, submit } => {
+                    click(1)?;
+                    if action.target.role == "GrokComposer" {
+                        thread::sleep(Duration::from_millis(25));
+                        let current = top()?;
+                        ensure!(
+                            current.id == win.id
+                                && current.pid == win.pid
+                                && current.bounds == win.bounds
+                                && (current.title.is_empty() || current.title == win.title),
+                            "Typing destination changed"
+                        );
+                        let chars = text.encode_utf16().collect::<Vec<_>>();
+                        for insert in [true, false] {
+                            let mut ok = false;
+                            for wait in [0, 20, 50, 100, 200] {
+                                if wait > 0 {
+                                    thread::sleep(Duration::from_millis(wait));
+                                }
+                                check()?;
+                                let result = unsafe {
+                                    rd_grok_prompt(
+                                        win.pid as i32,
+                                        chars.as_ptr(),
+                                        chars.len() as i32,
+                                        insert,
+                                    )
+                                };
+                                ensure!(
+                                    result >= 0,
+                                    "Grok changed before the edit. No prompt submitted."
+                                );
+                                if result == 1 {
+                                    ok = true;
+                                    break;
+                                }
+                            }
+                            ensure!(
+                                ok,
+                                "Could not verify the text in Grok. No prompt submitted."
+                            );
+                            if insert {
+                                let mut batch = Vec::with_capacity(16);
+                                for ch in text.chars() {
+                                    if batch.len() + ch.len_utf16() > 16 {
+                                        key(0, false, &batch)?;
+                                        batch.clear();
+                                    }
+                                    batch.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+                                }
+                                if !batch.is_empty() {
+                                    key(0, false, &batch)?;
+                                }
+                            }
+                        }
+                        if *submit {
+                            key(36, false, &[])?;
+                        }
+                        return Ok(());
+                    }
+                    let focused = || {
+                        for pause in [0, 12, 28, 55, 110] {
+                            if pause > 0 {
+                                thread::sleep(Duration::from_millis(pause));
+                            }
+                            if !lock.live(t) {
+                                return false;
+                            }
+                            if unsafe { rd_text_focus(win.pid as i32, win.id as u32, x, y) } {
+                                return true;
+                            }
+                        }
+                        false
+                    };
+                    ensure!(focused(), "Typing destination is not a verified text field");
+                    // A search box can open its suggestions in a window of their own.
+                    // The focused field was just checked, so only another app, or
+                    // another page in the same window, is a different destination.
                     let current = top()?;
                     ensure!(
-                        current.id == win.id
-                            && current.pid == win.pid
-                            && current.bounds == win.bounds
-                            && (current.title.is_empty() || current.title == win.title),
+                        current.pid == win.pid
+                            && (current.id != win.id
+                                || current.title.is_empty()
+                                || current.title == win.title),
                         "Typing destination changed"
                     );
-                    let chars = text.encode_utf16().collect::<Vec<_>>();
-                    for insert in [true, false] {
-                        let mut ok = false;
-                        for wait in [0, 20, 50, 100, 200] {
-                            if wait > 0 {
-                                thread::sleep(Duration::from_millis(wait));
-                            }
-                            check()?;
-                            let result = unsafe {
-                                rd_grok_prompt(
-                                    win.pid as i32,
-                                    chars.as_ptr(),
-                                    chars.len() as i32,
-                                    insert,
-                                )
-                            };
-                            ensure!(
-                                result >= 0,
-                                "Grok changed before the edit. No prompt submitted."
-                            );
-                            if result == 1 {
-                                ok = true;
-                                break;
+                    let mut batch = Vec::with_capacity(16);
+                    let mut sent_chars = 0usize;
+                    for ch in text.chars() {
+                        if batch.len() + ch.len_utf16() > 16 {
+                            key(0, false, &batch)?;
+                            batch.clear();
+                            sent_chars += 16;
+                            if sent_chars.is_multiple_of(64) {
+                                ensure!(
+                                    focused(),
+                                    "Typing stopped partway because the text field lost focus"
+                                );
                             }
                         }
-                        ensure!(
-                            ok,
-                            "Could not verify the text in Grok. No prompt submitted."
-                        );
-                        if insert {
-                            let mut batch = Vec::with_capacity(16);
-                            for ch in text.chars() {
-                                if batch.len() + ch.len_utf16() > 16 {
-                                    key(0, false, &batch)?;
-                                    batch.clear();
-                                }
-                                batch.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
-                            }
-                            if !batch.is_empty() {
-                                key(0, false, &batch)?;
-                            }
-                        }
+                        batch.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+                    }
+                    if !batch.is_empty() {
+                        key(0, false, &batch)?;
                     }
                     if *submit {
+                        thread::sleep(Duration::from_millis(18));
+                        let current = top()?;
+                        ensure!(
+                            current.pid == win.pid && focused(),
+                            "Typing destination changed before Enter"
+                        );
                         key(36, false, &[])?;
                     }
-                    return Ok(());
                 }
-                let focused = || {
-                    for pause in [0, 12, 28, 55, 110] {
-                        if pause > 0 {
-                            thread::sleep(Duration::from_millis(pause));
-                        }
-                        if !lock.live(t) {
-                            return false;
-                        }
-                        if unsafe { rd_text_focus(win.pid as i32, x, y) } {
-                            return true;
-                        }
-                    }
-                    false
-                };
-                ensure!(focused(), "Typing destination is not a verified text field");
-                let current = top()?;
-                ensure!(
-                    current.id == win.id
-                        && current.pid == win.pid
-                        && current.bounds == win.bounds
-                        && (current.title.is_empty() || current.title == win.title),
-                    "Typing destination changed"
-                );
-                let mut batch = Vec::with_capacity(16);
-                let mut sent_chars = 0usize;
-                for ch in text.chars() {
-                    if batch.len() + ch.len_utf16() > 16 {
-                        key(0, false, &batch)?;
-                        batch.clear();
-                        sent_chars += 16;
-                        if sent_chars.is_multiple_of(64) {
-                            ensure!(focused(), "Typing destination is not a verified text field");
-                        }
-                    }
-                    batch.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
-                }
-                if !batch.is_empty() {
-                    key(0, false, &batch)?;
-                }
-                if *submit {
-                    thread::sleep(Duration::from_millis(18));
-                    let current = top()?;
-                    ensure!(
-                        current.id == win.id && current.pid == win.pid && focused(),
-                        "Typing destination changed before Enter"
-                    );
-                    key(36, false, &[])?;
-                }
+                Gesture::OpenUrl { .. } | Gesture::OpenApp { .. } => {}
             }
-            Gesture::OpenUrl { .. } | Gesture::OpenApp { .. } => {}
-        }
-        Ok(())
+            Ok(())
+        };
+        send().map_err(|error| {
+            if moved.get() || typed.get() {
+                Partial::new(typed.get(), &error).into()
+            } else {
+                error
+            }
+        })
     }
 }

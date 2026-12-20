@@ -244,11 +244,44 @@ static CGDirectDisplayID displayForRect(CGRect window) {
     RDDisplaySnapshot snap = captureDisplays();
     return displayForRectCached(window, &snap);
 }
+static id attribute(AXUIElementRef e, NSString *k);
+static CGRect axBounds(AXUIElementRef e);
+static BOOL closeRects(CGRect a, CGRect b) {
+    return fabs(a.origin.x - b.origin.x) <= 4 && fabs(a.origin.y - b.origin.y) <= 4 &&
+           fabs(a.size.width - b.size.width) <= 4 && fabs(a.size.height - b.size.height) <= 4;
+}
+// Search suggestions, tooltips and similar popups are windows of their own,
+// but they hold no controls and often cannot be captured. When the app says
+// its focused window is a larger one behind the popup, that is the window in
+// use. A dialog or sheet is focused itself, so it is still chosen.
+static NSDictionary *behindPopup(NSDictionary *front, NSArray *windows) {
+    pid_t pid = [front[(id)kCGWindowOwnerPID] intValue];
+    CGRect shape = windowRect(front);
+    double area = shape.size.width * shape.size.height;
+    NSMutableArray *larger = [NSMutableArray new];
+    for (NSDictionary *d in windows) {
+        CGRect r = windowRect(d);
+        if (d != front && [d[(id)kCGWindowOwnerPID] intValue] == pid && windowInfo(d) &&
+            r.size.width * r.size.height > area && CGRectIntersectsRect(r, shape))
+            [larger addObject:d];
+    }
+    if (!larger.count || !AXIsProcessTrusted()) return front;
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    AXUIElementSetMessagingTimeout(app, 0.08);
+    id focused = attribute(app, @"AXFocusedWindow");
+    CGRect used = focused ? axBounds((__bridge AXUIElementRef)focused) : CGRectNull;
+    CFRelease(app);
+    if (CGRectIsNull(used) || closeRects(used, shape)) return front;
+    for (NSDictionary *d in larger)
+        if (closeRects(used, windowRect(d))) return d;
+    return front;
+}
 static NSDictionary *displayTop(CGDirectDisplayID display) {
     RDDisplaySnapshot snap = display ? captureDisplays() : (RDDisplaySnapshot){0};
-    for (NSDictionary *d in visibleWindows()) {
-        NSDictionary *w = windowInfo(d);
-        if (w && (!display || displayForRectCached(windowRect(d), &snap) == display)) return w;
+    NSArray *windows = visibleWindows();
+    for (NSDictionary *d in windows) {
+        if (windowInfo(d) && (!display || displayForRectCached(windowRect(d), &snap) == display))
+            return windowInfo(behindPopup(d, windows));
     }
     return nil;
 }
@@ -1257,6 +1290,17 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
         int count = 0;
         BOOL secure = NO;
         BOOL changed = NO;
+        // Sidebars and lists often leave a row unnamed and put its name in a
+        // text inside it. Without a name the row could not be chosen at all.
+        BOOL unnamedRow = NO;
+        NSUInteger rowDepth = 0;
+        // Switches and menus are often unnamed, with their name on the same line.
+        NSMutableArray *unnamed = [NSMutableArray new];
+        static NSSet *valued;
+        static dispatch_once_t valuedOnce;
+        dispatch_once(&valuedOnce, ^{
+            valued = [NSSet setWithArray:@[ @"AXCheckBox", @"AXSwitch", @"AXRadioButton", @"AXPopUpButton" ]];
+        });
         CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
         while (stack.count > 0 && ++count <= 1800 && CFAbsoluteTimeGetCurrent() - start < .7) {
             id obj = stack.lastObject;
@@ -1328,14 +1372,47 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                 if ([role isEqual:@"AXStaticText"] && label.length && pageText.count < 450)
                     [pageText addObject:label];
             }
-            if ([controls containsObject:role] && visible &&
-                !([v[7] isKindOfClass:NSNumber.class] && ![v[7] boolValue]) && (label.length || editable) &&
+            BOOL enabled = !([v[7] isKindOfClass:NSNumber.class] && ![v[7] boolValue]);
+            // Everything inside a row is read before the stack shrinks below
+            // where it was when the row was taken off it.
+            if ([role isEqual:@"AXRow"]) {
+                unnamedRow = visible && enabled && !label.length;
+                rowDepth = stack.count;
+            } else if (stack.count < rowDepth)
+                unnamedRow = NO;
+            else if (unnamedRow && [role isEqual:@"AXStaticText"] && label.length &&
+                     CGRectContainsPoint(bounds, CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r)))) {
+                // Aim at the name. The middle of a half-hidden row may be covered.
+                if (targets.count < 240)
+                    [targets addObject:@{
+                        @"role" : @"AXRow",
+                        @"label" : label,
+                        @"rect" : box(r),
+                        @"editable" : @NO
+                    }];
+                unnamedRow = NO;
+            }
+            // Without its state a switch looks the same before and after a click.
+            NSString *state = @"";
+            if ([valued containsObject:role]) {
+                if ([v[4] isKindOfClass:NSNumber.class]) {
+                    int set = [v[4] intValue];
+                    BOOL radio = [role isEqual:@"AXRadioButton"];
+                    state = set == 1 ? (radio ? @"selected" : @"on")
+                                     : (set == 0 ? (radio ? @"not selected" : @"off") : @"mixed");
+                } else if (valText.length && ![valText isEqual:label])
+                    state = valText.length > 80 ? [valText substringToIndex:80] : valText;
+                if (visible && enabled && !label.length && unnamed.count < 60)
+                    [unnamed addObject:@{@"role" : role, @"rect" : box(r), @"state" : state}];
+            }
+            if ([controls containsObject:role] && visible && enabled && (label.length || editable) &&
                 targets.count < 240) {
                 [targets addObject:@{
                     @"role" : role,
                     @"label" : label.length ? label : @"Text field",
                     @"rect" : box(r),
-                    @"editable" : @(editable)
+                    @"editable" : @(editable),
+                    @"state" : state
                 }];
             } else if (label.length && spans.count < 800) {
                 [spans addObject:@{@"text" : label, @"rect" : box(r)}];
@@ -1351,6 +1428,25 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                     }
                 }
             }
+        }
+        for (NSDictionary *item in unnamed) {
+            NSDictionary *at = item[@"rect"];
+            double left = [at[@"x"] doubleValue], middle = [at[@"y"] doubleValue] + [at[@"h"] doubleValue] / 2;
+            NSString *name = nil;
+            double nearest = -INFINITY;
+            for (NSDictionary *span in spans) {
+                NSDictionary *place = span[@"rect"];
+                double x = [place[@"x"] doubleValue], y = [place[@"y"] doubleValue];
+                if (x >= left || x <= nearest || middle < y || middle > y + [place[@"h"] doubleValue])
+                    continue;
+                nearest = x;
+                name = span[@"text"];
+            }
+            if (name.length && targets.count < 240)
+                [targets addObject:@{
+                    @"role" : item[@"role"], @"label" : name, @"rect" : at,
+                    @"editable" : @NO, @"state" : item[@"state"]
+                }];
         }
         return encoded(@{
             @"bounds":box(bounds),
@@ -1562,6 +1658,45 @@ static SCWindow *findWindow(CGWindowID wid) API_AVAILABLE(macos(14.0)) {
         return cached;
     }
 }
+// A window that cannot be captured by itself is still on the screen. Capture
+// its place there, showing only the app that owns it, so nothing from another
+// app and no private window of one can appear in the picture.
+static id screenRegion(CGWindowID wid, CGRect place, SCStreamConfiguration *config) API_AVAILABLE(macos(14.0)) {
+    pid_t pid = 0;
+    for (NSDictionary *d in visibleWindows())
+        if ([d[(id)kCGWindowNumber] unsignedIntValue] == wid) pid = [d[(id)kCGWindowOwnerPID] intValue];
+    if (!pid || pid == getpid()) return nil;
+    CGDirectDisplayID display = displayForRect(place);
+    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+    __block id result = nil;
+    [SCShareableContent
+        getShareableContentExcludingDesktopWindows:YES
+                               onScreenWindowsOnly:YES
+                                 completionHandler:^(SCShareableContent *content, NSError *err) {
+        (void)err;
+        SCDisplay *screen = nil;
+        for (SCDisplay *d in content.displays) if (d.displayID == display) screen = d;
+        SCRunningApplication *owner = nil;
+        for (SCRunningApplication *a in content.applications) if (a.processID == pid) owner = a;
+        if (!screen || !owner) {
+            dispatch_semaphore_signal(ready);
+            return;
+        }
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:screen
+                                                     includingApplications:@[ owner ]
+                                                          exceptingWindows:@[]];
+        config.sourceRect = CGRectOffset(place, -screen.frame.origin.x, -screen.frame.origin.y);
+        [SCScreenshotManager captureImageWithFilter:filter
+                                      configuration:config
+                                  completionHandler:^(CGImageRef image, NSError *error) {
+                                    (void)error;
+                                    if (image) result = (__bridge id)image;
+                                    dispatch_semaphore_signal(ready);
+                                  }];
+    }];
+    if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 2500 * NSEC_PER_MSEC))) return nil;
+    return result;
+}
 static NSString *cgImageDigest(CGImageRef image) {
     CFDataRef raw = CGDataProviderCopyData(CGImageGetDataProvider(image));
     if (!raw) return @"";
@@ -1587,9 +1722,6 @@ char *rd_capture(unsigned int wid, double x, double y, double w, double h, bool 
             return NULL;
         if (@available(macOS 14.0, *)) {
             SCWindow *window = findWindow(wid);
-            if (!window)
-                return NULL;
-            SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:window];
             SCStreamConfiguration *config = [SCStreamConfiguration new];
             double scale = MIN(1., (ocr ? 1560. : 940.) / MAX(w, h));
             config.width = (size_t)round(w * scale);
@@ -1600,8 +1732,10 @@ char *rd_capture(unsigned int wid, double x, double y, double w, double h, bool 
             if (@available(macOS 14.2, *)) {
                 config.includeChildWindows = NO;
             }
-            __block id owner = ocr ? nil : windowFrame(wid, filter, config);
-            if (!owner) {
+            SCContentFilter *filter =
+                window ? [[SCContentFilter alloc] initWithDesktopIndependentWindow:window] : nil;
+            __block id owner = ocr || !filter ? nil : windowFrame(wid, filter, config);
+            if (!owner && filter) {
                 dispatch_semaphore_t ready = dispatch_semaphore_create(0);
                 [SCScreenshotManager captureImageWithFilter:filter
                                               configuration:config
@@ -1611,10 +1745,13 @@ char *rd_capture(unsigned int wid, double x, double y, double w, double h, bool 
                                                 owner = (__bridge id)image;
                                             dispatch_semaphore_signal(ready);
                                           }];
-                if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) ||
-                    !owner)
+                if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)))
                     return NULL;
             }
+            if (!owner)
+                owner = screenRegion(wid, CGRectMake(x, y, w, h), config);
+            if (!owner)
+                return NULL;
             CGImageRef image = (__bridge CGImageRef)owner;
             NSMutableArray *words = [NSMutableArray new];
             if (ocr) {
@@ -1927,7 +2064,39 @@ int rd_grok_prompt(int pid, const uint16_t *chars, int count, bool insert) {
         return 1;
     }
 }
-bool rd_text_focus(int pid, double x, double y) {
+static CGRect openWindow(int pid, unsigned int wid) {
+    for (NSDictionary *d in visibleWindows())
+        if ([d[(id)kCGWindowNumber] unsignedIntValue] == wid && [d[(id)kCGWindowOwnerPID] intValue] == pid)
+            return windowRect(d);
+    return CGRectNull;
+}
+bool rd_window_open(int pid, unsigned int wid) {
+    @autoreleasepool {
+        return !CGRectIsNull(openWindow(pid, wid));
+    }
+}
+bool rd_close_window(int pid, unsigned int wid) {
+    @autoreleasepool {
+        CGRect place = openWindow(pid, wid);
+        if (!atomic_load(&listening) || CGRectIsNull(place) ||
+            NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid)
+            return false;
+        AXUIElementRef app = AXUIElementCreateApplication(pid);
+        AXUIElementSetMessagingTimeout(app, 0.25);
+        id window = attribute(app, @"AXFocusedWindow");
+        CFRelease(app);
+        if (!window || !closeRects(axBounds((__bridge AXUIElementRef)window), place))
+            return false;
+        id button = attribute((__bridge AXUIElementRef)window, @"AXCloseButton");
+        // Closing can open a question and answer late. The check afterwards decides.
+        AXError result = button ? AXUIElementPerformAction((__bridge AXUIElementRef)button, kAXPressAction)
+                                : kAXErrorNoValue;
+        return result == kAXErrorSuccess || result == kAXErrorCannotComplete;
+    }
+}
+// The field with the focus must be in the approved window and at the approved
+// place. The click may have opened another window with a field of its own.
+bool rd_text_focus(int pid, unsigned int wid, double x, double y) {
     @autoreleasepool {
         if (!atomic_load(&listening) ||
             NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid)
@@ -1943,7 +2112,7 @@ bool rd_text_focus(int pid, double x, double y) {
         static NSSet *textRoles, *groupRoles;
         static dispatch_once_t focusOnce;
         dispatch_once(&focusOnce, ^{
-            focusAttrs = @[ @"AXSubrole", @"AXRole", @"AXPosition", @"AXSize" ];
+            focusAttrs = @[ @"AXSubrole", @"AXRole", @"AXPosition", @"AXSize", @"AXWindow" ];
             textRoles = [NSSet setWithArray:@[ @"AXTextField", @"AXTextArea", @"AXComboBox", @"AXSearchField" ]];
             groupRoles = [NSSet setWithArray:@[ @"AXWebArea", @"AXGroup" ]];
         });
@@ -1951,15 +2120,21 @@ bool rd_text_focus(int pid, double x, double y) {
         if (AXUIElementCopyMultipleAttributeValues(el, (__bridge CFArrayRef)focusAttrs, 0, &vals) != kAXErrorSuccess || !vals)
             return false;
         NSArray *arr = CFBridgingRelease(vals);
-        if (arr.count < 4)
+        if (arr.count < 5)
             return false;
         if ([validText(arr[0]) isEqualToString:@"AXSecureTextField"])
             return false;
+        if (CFGetTypeID((__bridge CFTypeRef)arr[4]) == AXUIElementGetTypeID()) {
+            if (!closeRects(axBounds((__bridge AXUIElementRef)arr[4]), openWindow(pid, wid)))
+                return false;
+        } else if ([top()[@"id"] unsignedIntValue] != wid)
+            return false;
         NSString *role = validText(arr[1]);
+        CGRect r = boundsOf(arr[2], arr[3]);
+        // A field can grow or shift a little once it has the focus.
         if ([textRoles containsObject:role])
-            return true;
+            return CGRectContainsPoint(CGRectInset(r, -24, -24), CGPointMake(x, y));
         if ([groupRoles containsObject:role]) {
-            CGRect r = boundsOf(arr[2], arr[3]);
             return r.size.width > 1 && r.size.height > 1 && CGRectContainsPoint(r, CGPointMake(x, y));
         }
         return false;

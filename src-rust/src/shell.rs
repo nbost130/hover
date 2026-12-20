@@ -1330,6 +1330,9 @@ impl Desktop {
                         .secrets()
                         .redactor
                         .display(&crate::model::short(arg(&data, "text")?, 4000));
+                    if data["role"] == "user" {
+                        self.voice.heard(arg(&data, "id")?);
+                    }
                     if data["role"] == "user"
                         && data["final"] == true
                         && rt.preferences().voice == Speech::Fish

@@ -570,6 +570,7 @@ impl Captions {
         };
         match kind {
             "input_audio_buffer.speech_started" => {
+                owner.heard(id);
                 self.transcribing = Some(item.to_owned());
                 self.held_desktop_calls.clear();
                 self.voice_change = None;

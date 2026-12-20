@@ -7,7 +7,7 @@ use reflexdesk::{
     settings::{Speech, Vessel},
     workflow::PlanningContext,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{collections::VecDeque, sync::Mutex};
 
 #[derive(Default)]
@@ -35,6 +35,18 @@ struct Device {
     /// Models a conversation that keeps updating. A sent message shows up in
     /// it, or nothing tells whether it was sent.
     chat: Option<bool>,
+    /// Models a click that opens another window of the same app.
+    opens_window: bool,
+    /// Models two recordings. Selecting one shows Delete, which removes it.
+    recordings: bool,
+    /// Models one Delete button for whatever is selected. `true` asks first.
+    delete: Option<bool>,
+    /// Models another app coming to the front by itself after the first input.
+    intrudes: bool,
+    /// Models a settings switch that keeps its name and place when used.
+    switch: bool,
+    /// Models the text field losing the focus, before or after some typing.
+    interrupted: Mutex<Option<bool>>,
     /// Models the control sliding to a new place from this read onward.
     slides_from: Option<usize>,
     /// Models another window taking the front from this read onward.
@@ -74,6 +86,10 @@ impl DesktopDriver for Device {
                 matches!(&action.gesture,Gesture::Type{text,submit:true} if text.contains("astra 6.3") && text.contains("top 3"))
             );
             assert_eq!(self.window.writes.load(SeqCst), 0);
+        }
+        if let Some(typed) = self.interrupted.lock().unwrap().take() {
+            let why = anyhow::anyhow!("Typing destination changed");
+            return Err(reflexdesk::platform::Partial::new(typed, &why).into());
         }
         self.window.dispatch(w, action, lock, t)
     }
@@ -155,6 +171,82 @@ impl DesktopDriver for Device {
         }
         if self.transient_blank && self.window.post_reads.load(SeqCst) == 1 {
             f.targets.clear();
+        }
+        let sent = self.window.writes.load(SeqCst);
+        if self.opens_window && sent > 0 {
+            f.window.id += 1;
+            f.window.title = "Details".into();
+        }
+        if self.recordings {
+            let names: &[&str] = match sent {
+                0 => &["Morning", "Evening"],
+                1 => &["Morning", "Evening", "Delete"],
+                2 => &["Evening"],
+                3 => &["Evening", "Delete"],
+                _ => &[],
+            };
+            f.targets = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| Target {
+                    label: (*name).into(),
+                    role: if *name == "Delete" {
+                        "AXButton"
+                    } else {
+                        "AXRow"
+                    }
+                    .into(),
+                    rect: Rect {
+                        x: 100.,
+                        y: 100. + 60. * i as f64,
+                        w: 200.,
+                        h: 30.,
+                    },
+                    ..Default::default()
+                })
+                .collect();
+        }
+        if let Some(asks) = self.delete {
+            let names: &[&str] = match (asks, sent) {
+                (false, 0) => &["Morning", "Delete", "Evening"],
+                (false, 1) => &["Evening", "Delete"],
+                (true, 0) => &["Morning", "Delete"],
+                (true, 1) => &["Cancel", "Delete"],
+                _ => &[],
+            };
+            f.targets = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| Target {
+                    label: (*name).into(),
+                    role: "AXButton".into(),
+                    rect: Rect {
+                        x: 100.,
+                        y: 100. + 60. * i as f64,
+                        w: 200.,
+                        h: 30.,
+                    },
+                    ..Default::default()
+                })
+                .collect();
+        }
+        if self.switch {
+            f.targets = vec![Target {
+                label: "Claude".into(),
+                role: "AXCheckBox".into(),
+                state: if sent.is_multiple_of(2) { "off" } else { "on" }.into(),
+                rect: Rect {
+                    x: 800.,
+                    y: 200.,
+                    w: 40.,
+                    h: 20.,
+                },
+                ..Default::default()
+            }];
+        }
+        if self.intrudes && sent > 0 {
+            f.window.pid = 77;
+            f.window.app = "Mail".into();
         }
         if let Some(echo) = self.chat {
             let at = |y| Rect {
@@ -454,7 +546,7 @@ impl Brain for Script {
             .unwrap()
             .push((goal.to_owned(), planning.clone()));
         let mut screens = self.screens.lock().unwrap();
-        assert_eq!(history.len(), screens.len());
+        assert!(history.len() >= screens.len());
         if let Some(f) = frame {
             assert!(f.jpeg.is_empty() && f.field_values.is_empty());
         }
@@ -473,7 +565,7 @@ impl Brain for Script {
         _: Option<&str>,
         _: bool,
     ) -> Result<Pick> {
-        anyhow::bail!("Invalid element hint")
+        anyhow::bail!("The model could not identify a safe target.")
     }
 }
 
@@ -861,7 +953,14 @@ async fn generic_planner_can_use_previous_chat_and_ask_a_specific_question() {
     assert_eq!(lab.run(goal).await.unwrap()["answer"], question);
     let seen = lab.plan.prior.lock().unwrap();
     assert_eq!(seen[0].0, goal);
-    assert_eq!(seen[0].1.prior_turns.len(), 1);
+    // The failed request is remembered too, so "try again" has something to
+    // go on.
+    assert_eq!(seen[0].1.prior_turns.len(), 2);
+    assert_eq!(seen[0].1.prior_turns[1]["kind"], "stopped");
+    assert!(seen[0].1.prior_turns[1]["reply"]
+        .as_str()
+        .unwrap()
+        .starts_with("Not finished. "));
     assert_eq!(
         seen[0].1.prior_turns[0]["reply"],
         "Opened 1 link in a new tab."
@@ -1084,10 +1183,13 @@ async fn all_links_on_the_current_page_skip_credential_and_non_web_destinations(
 
 #[tokio::test]
 async fn contextual_navigation_starts_with_a_window_observation() {
-    let lab = Scenario::steps(TestWindow::default(), vec![done()]);
-    let result = lab.run("Open the selected result on this page").await;
-    assert!(result.unwrap_err().to_string().contains("without taking"));
-    assert_eq!(lab.screens(), [true]);
+    let lab = Scenario::steps(TestWindow::default(), vec![done(), done()]);
+    let v = lab
+        .run("Open the selected result on this page")
+        .await
+        .unwrap();
+    assert_eq!((&v["steps"], &v["verified"]), (&json!(0), &json!(false)));
+    assert_eq!(lab.screens(), [true, true]);
     assert_eq!(lab.launches(), 0);
 }
 
@@ -1095,20 +1197,22 @@ async fn contextual_navigation_starts_with_a_window_observation() {
 async fn an_unstated_source_does_not_let_the_planner_guess_another_website() {
     let lab = Scenario::steps(
         TestWindow::default(),
-        vec![AgentMove::OpenUrl {
-            url: "https://news.google.com/".into(),
-            reason: "Look up results on another website".into(),
-        }],
+        (0..3)
+            .map(|_| AgentMove::OpenUrl {
+                url: "https://news.google.com/".into(),
+                reason: "Look up results on another website".into(),
+            })
+            .collect(),
     );
     let result = lab.run("Open the visible results in separate tabs").await;
     assert!(result
         .unwrap_err()
         .to_string()
         .contains("on the current page"));
-    assert_eq!(lab.screens(), [true]);
+    assert_eq!(lab.screens(), [true, true, true]);
     assert_eq!(lab.launches(), 0);
     assert_eq!(lab.plan.route_views.lock().unwrap().len(), 1);
-    assert_eq!(lab.d.observations.load(SeqCst), 1);
+    assert_eq!(lab.d.observations.load(SeqCst), 3);
 }
 
 #[tokio::test]
@@ -1600,20 +1704,19 @@ async fn approved_launch_survives_a_live_source_window_but_not_a_different_one()
                 replaced_from,
                 ..Default::default()
             },
-            vec![launch(), done()],
+            if replaced_from.is_some() {
+                vec![launch(), launch(), done()]
+            } else {
+                vec![launch(), done()]
+            },
             screen(),
         );
         lab.rt.select_mode(Mode::Yolo, false).unwrap();
-        let result = lab.run(GOAL).await;
+        // With another window in front, it looks again before launching.
+        let result = lab.run(GOAL).await.unwrap();
         assert!(lab.rt.card().is_none());
-        if replaced_from.is_some() {
-            let e = result.unwrap_err().to_string();
-            assert!(e.contains("The source window changed"), "{e}");
-            assert_eq!(lab.launches(), 0);
-        } else {
-            assert_eq!(result.unwrap()["verified"], true);
-            assert_eq!(lab.launches(), 1);
-        }
+        assert_eq!(result["verified"], true);
+        assert_eq!(lab.launches(), 1);
     }
 }
 
@@ -1642,7 +1745,7 @@ async fn a_window_that_never_stops_changing_can_still_be_used() {
             },
             ..Default::default()
         },
-        vec![click("Refresh Metrics"), click("Refresh Metrics")],
+        (0..4).map(|_| click("Refresh Metrics")).collect(),
         screen(),
     );
     lab.rt.select_mode(Mode::Yolo, false).unwrap();
@@ -1665,6 +1768,76 @@ async fn a_control_that_slides_away_is_chosen_again_before_anything_is_sent() {
     let v = lab.run(GOAL).await.unwrap();
     assert_eq!((lab.clicks(), &v["verified"]), (1, &Value::Bool(true)));
     assert_eq!(lab.screens().len(), 3);
+}
+
+#[tokio::test]
+async fn a_window_that_opens_because_of_a_step_does_not_end_the_task() {
+    let lab = Scenario::new(
+        Device {
+            opens_window: true,
+            ..Default::default()
+        },
+        vec![click("Refresh Metrics"), done()],
+        screen(),
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let v = lab.run(GOAL).await.unwrap();
+    assert_eq!((lab.clicks(), &v["verified"]), (1, &json!(true)));
+}
+
+#[tokio::test]
+async fn a_step_that_never_started_is_tried_another_way() {
+    let lab = Scenario::steps(
+        TestWindow::default(),
+        vec![
+            AgentMove::OpenUrl {
+                url: "x-apple.systempreferences:com.apple.preference.security".into(),
+                reason: String::new(),
+            },
+            AgentMove::Click {
+                goal: "Click Privacy".into(),
+                target: None,
+                double: false,
+                reason: String::new(),
+            },
+            click("Refresh Metrics"),
+            done(),
+        ],
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let v = lab.run("Show the metrics and refresh them").await.unwrap();
+    assert_eq!((lab.clicks(), lab.launches()), (1, 0));
+    assert_eq!(v["verified"], true);
+}
+
+#[tokio::test]
+async fn the_same_button_can_be_used_for_the_next_item() {
+    let pick = |label: &str, id: &str| AgentMove::Click {
+        goal: format!("Click {label}"),
+        target: Some(id.into()),
+        double: false,
+        reason: String::new(),
+    };
+    let lab = Scenario::new(
+        Device {
+            recordings: true,
+            ..Default::default()
+        },
+        vec![
+            pick("Morning", "el_001"),
+            pick("Delete", "el_003"),
+            pick("Evening", "el_001"),
+            pick("Delete", "el_002"),
+            done(),
+        ],
+        screen(),
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let v = lab
+        .run("Delete both recordings in this window")
+        .await
+        .unwrap();
+    assert_eq!((lab.clicks(), &v["verified"]), (4, &json!(true)));
 }
 
 #[tokio::test]
@@ -1713,9 +1886,181 @@ async fn an_unconfirmed_message_is_never_sent_again_another_way() {
     }
 }
 
+fn press(id: &str) -> AgentMove {
+    AgentMove::Click {
+        goal: "Click Delete".into(),
+        target: Some(id.into()),
+        double: false,
+        reason: String::new(),
+    }
+}
+fn reply(submit: bool) -> AgentMove {
+    AgentMove::Type {
+        goal: "Reply to Dana".into(),
+        target: Some("el_001".into()),
+        text: "Friday at noon works".into(),
+        submit,
+        reason: String::new(),
+    }
+}
+fn yolo(d: Device, moves: Vec<AgentMove>) -> Scenario {
+    let lab = Scenario::new(d, moves, screen());
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    lab
+}
+
+#[tokio::test]
+async fn a_second_delete_or_send_needs_another_item_not_just_another_screen() {
+    // The next recording is selected by itself. Deleting it was never asked for.
+    let lab = yolo(
+        Device {
+            delete: Some(false),
+            ..Default::default()
+        },
+        (0..4).map(|_| press("el_002")).collect(),
+    );
+    let e = lab.run("Delete this recording").await.unwrap_err();
+    assert!(e.to_string().contains("select that one first"), "{e}");
+    assert_eq!(lab.clicks(), 1);
+    // The message shows up, which changes the screen. It is still the same one.
+    let lab = yolo(
+        Device {
+            chat: Some(true),
+            ..Default::default()
+        },
+        (0..4).map(|_| reply(true)).collect(),
+    );
+    let e = lab.run("Reply to Dana in this window").await.unwrap_err();
+    assert!(e.to_string().contains("select that one first"), "{e}");
+    assert_eq!(lab.clicks(), 1);
+    // Answering "Are you sure?" finishes the first delete.
+    let lab = yolo(
+        Device {
+            delete: Some(true),
+            ..Default::default()
+        },
+        vec![press("el_002"), press("el_002"), done()],
+    );
+    let v = lab.run("Delete this recording").await.unwrap();
+    assert_eq!((lab.clicks(), &v["verified"]), (2, &json!(true)));
+}
+
+#[tokio::test]
+async fn a_switch_that_turns_on_counts_as_done() {
+    let lab = yolo(
+        Device {
+            switch: true,
+            ..Default::default()
+        },
+        vec![click("Claude"), done()],
+    );
+    let v = lab.run("Turn on Claude in this window").await.unwrap();
+    assert_eq!((lab.clicks(), &v["verified"]), (1, &json!(true)));
+    let history = lab.rt.store.history().unwrap();
+    assert!(history.iter().any(|r| r.reason == "Now on"), "{history:?}");
+}
+
+#[tokio::test]
+async fn a_new_window_does_not_prove_that_a_message_was_sent() {
+    let lab = yolo(
+        Device {
+            chat: Some(false),
+            opens_window: true,
+            ..Default::default()
+        },
+        vec![reply(true), reply(true), done()],
+    );
+    let v = lab.run("Reply to Dana in this window").await.unwrap();
+    assert_eq!((lab.clicks(), &v["verified"]), (1, &json!(false)));
+}
+
+#[tokio::test]
+async fn typing_in_an_app_that_took_the_front_by_itself_needs_a_yes() {
+    let lab = yolo(
+        Device {
+            chat: Some(false),
+            intrudes: true,
+            ..Default::default()
+        },
+        vec![
+            AgentMove::Scroll {
+                direction: "down".into(),
+                reason: String::new(),
+            },
+            reply(false),
+        ],
+    );
+    let job = lab.start("Reply to Dana in this window", Origin::Local);
+    let mut card = None;
+    for _ in 0..800 {
+        card = lab.rt.card();
+        if card.is_some() || job.is_finished() {
+            break;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    let card = card.expect("typed into another app without asking");
+    assert!(card.reason.contains("different app"), "{}", card.reason);
+    lab.rt.respond(&card.nonce, false).unwrap();
+    assert!(job.await.unwrap().is_err());
+    assert_eq!(lab.clicks(), 1);
+}
+
+#[tokio::test]
+async fn interrupted_typing_is_retried_only_if_nothing_was_typed() {
+    for (typed, clicks) in [(false, 1), (true, 0)] {
+        let lab = yolo(
+            Device {
+                chat: Some(true),
+                interrupted: Mutex::new(Some(typed)),
+                ..Default::default()
+            },
+            vec![reply(true), reply(true), done()],
+        );
+        let result = lab.run("Reply to Dana in this window").await;
+        assert_eq!(lab.clicks(), clicks);
+        if typed {
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains("couldn’t confirm it went through"), "{e}");
+        } else {
+            assert_eq!(result.unwrap()["verified"], true);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_later_request_asks_before_sending_the_same_message_again() {
+    let lab = yolo(
+        Device {
+            chat: Some(false),
+            ..Default::default()
+        },
+        vec![reply(true), done(), reply(true)],
+    );
+    let goal = "Reply to Dana in this window";
+    let v = lab.run(goal).await.unwrap();
+    assert_eq!((lab.clicks(), &v["verified"]), (1, &json!(false)));
+    // The next request starts with an empty history of its own.
+    lab.plan.screens.lock().unwrap().clear();
+    let rt = lab.rt.clone();
+    let job = tokio::spawn(async move { rt.run("again".into(), goal.into(), Origin::Local).await });
+    let mut card = None;
+    while card.is_none() && !job.is_finished() {
+        sleep(Duration::from_millis(5)).await;
+        card = lab.rt.card();
+    }
+    let Some(card) = card else {
+        panic!("sent again without asking: {:?}", job.await.unwrap());
+    };
+    assert!(card.reason.contains("already did this"), "{}", card.reason);
+    lab.rt.respond(&card.nonce, false).unwrap();
+    assert!(job.await.unwrap().is_err());
+    assert_eq!(lab.clicks(), 1);
+}
+
 #[tokio::test]
 async fn hover_can_explain_its_own_last_failure() {
-    let lab = Scenario::steps(TestWindow::default(), vec![launch(), launch()]);
+    let lab = Scenario::steps(TestWindow::default(), (0..4).map(|_| launch()).collect());
     lab.rt.select_mode(Mode::Yolo, false).unwrap();
     let error = lab
         .run("Open Notes then click Refresh Metrics")
@@ -1772,7 +2117,8 @@ async fn planner_can_launch_then_work_only_in_the_requested_window() {
 }
 #[tokio::test]
 async fn planner_cannot_open_twice_or_send_a_second_identical_input() {
-    let lab = Scenario::steps(TestWindow::default(), vec![launch(), launch()]);
+    let repeat = |f: fn() -> AgentMove| (0..4).map(|_| f()).collect::<Vec<_>>();
+    let lab = Scenario::steps(TestWindow::default(), repeat(launch));
     let e = lab
         .run("Open Notes then click Refresh Metrics")
         .await
@@ -1785,7 +2131,7 @@ async fn planner_cannot_open_twice_or_send_a_second_identical_input() {
             transient: true,
             ..Default::default()
         },
-        vec![click("Refresh Metrics"), click("Refresh Metrics")],
+        repeat(|| click("Refresh Metrics")),
     );
     let e = lab.run(GOAL).await.unwrap_err();
     assert!(e.to_string().contains("repeating"), "{e}");
@@ -1793,13 +2139,13 @@ async fn planner_cannot_open_twice_or_send_a_second_identical_input() {
 }
 #[tokio::test]
 async fn planner_needs_real_evidence_before_reporting_success() {
-    let lab = Scenario::steps(TestWindow::default(), vec![done()]);
-    assert!(lab
-        .run(GOAL)
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("without taking"));
+    let lab = Scenario::steps(TestWindow::default(), vec![done(), done()]);
+    let v = lab.run(GOAL).await.unwrap();
+    assert_eq!((&v["steps"], &v["verified"]), (&json!(0), &json!(false)));
+    assert!(v["answer"]
+        .as_str()
+        .unwrap()
+        .starts_with("I took no action. "));
     assert_eq!(lab.clicks(), 0);
     let lab = Scenario::steps(
         TestWindow {

@@ -69,6 +69,8 @@ pub struct Target {
     pub role: String,
     pub label: String,
     pub context: String,
+    /// On, off, selected or the chosen menu entry. Empty when it has none.
+    pub state: String,
     pub rect: Rect,
     pub editable: bool,
     pub protected: bool,
@@ -200,6 +202,8 @@ impl Frame {
             plain.push_str(&t.label);
             plain.push(' ');
             plain.push_str(&t.context);
+            plain.push(' ');
+            plain.push_str(&t.state);
             plain.push('\n')
         }
         for t in &self.spans {
@@ -245,6 +249,7 @@ impl Frame {
             feed_str(&mut h, &t.role);
             feed_str(&mut h, &t.label);
             feed_str(&mut h, &t.context);
+            feed_str(&mut h, &t.state);
             feed_rect(&mut h, &t.rect);
             h.update([t.editable as u8, t.protected as u8]);
         }
@@ -271,14 +276,21 @@ impl Frame {
                 if !ctx.is_empty() {
                     near_contexts.push(ctx.clone());
                 }
-                json!([
+                let mut element = json!([
                     e.id,
                     label,
                     ctx,
                     e.role,
                     e.rect.center().0.round() as i64,
                     e.rect.center().1.round() as i64
-                ])
+                ]);
+                if !e.state.is_empty() {
+                    element
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!(short(&e.state, 80)));
+                }
+                element
             })
             .collect();
         // Native trees often repeat the button title as a nearby static span.
@@ -492,6 +504,8 @@ impl Step {
                         | "address_bar"
                         | "new_tab"
                         | "close_tab"
+                        | "close_window"
+                        | "quit_app"
                         | "reload"
                         | "back"
                         | "forward"

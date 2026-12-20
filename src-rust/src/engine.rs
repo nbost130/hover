@@ -1271,8 +1271,69 @@ pub(crate) struct Chat {
     inspected_display: Option<u32>,
     workflows: VecDeque<(String, Workflow)>,
     workflow_ready: bool,
+    // Messages sent and steps left unconfirmed, so a retry asks first.
+    sent: VecDeque<(String, Instant)>,
+    stopped: Option<Instant>,
+    failures: (u32, Option<Instant>),
+    // Calls in a row that ran out of time while still making progress.
+    carried: u32,
 }
 impl Chat {
+    /// How long after something was sent the same thing counts as a repeat.
+    const REPEAT: Duration = Duration::from_secs(600);
+    /// The voice model can call again within a moment of a failure. A person
+    /// who wants another try speaks first, which clears both limits.
+    const AFTER_STOP: Duration = Duration::from_secs(15);
+    const AFTER_FAILURE: Duration = Duration::from_secs(60);
+    const TRIES: u32 = 4;
+
+    fn already_sent(&self, key: &str) -> bool {
+        self.sent
+            .iter()
+            .any(|(sent, at)| sent == key && at.elapsed() < Self::REPEAT)
+    }
+    fn remember_sent(&mut self, key: &str) {
+        self.sent
+            .retain(|(sent, at)| sent != key && at.elapsed() < Self::REPEAT);
+        if self.sent.len() == 32 {
+            self.sent.pop_front();
+        }
+        self.sent.push_back((key.to_owned(), Instant::now()));
+    }
+    /// The user spoke, so a new attempt is theirs.
+    pub(crate) fn heard(&mut self) {
+        self.stopped = None;
+        self.failures = (0, None);
+        self.carried = 0;
+    }
+    /// Why the voice model may not start another desktop task by itself.
+    pub(crate) fn refusal(&self) -> Option<&'static str> {
+        if self
+            .stopped
+            .is_some_and(|at| at.elapsed() < Self::AFTER_STOP)
+        {
+            return Some("Stopped");
+        }
+        let (failed, at) = self.failures;
+        (failed >= Self::TRIES && at.is_some_and(|at| at.elapsed() < Self::AFTER_FAILURE))
+            .then_some("Tried four times without finishing. Say what is in the way and ask the user how to go on.")
+    }
+    pub(crate) fn settled(&mut self, result: &Result<Value>) {
+        match result {
+            Err(error) if error.to_string() == "Stopped" => self.stopped = Some(Instant::now()),
+            // Not a failure, but not endless either.
+            Ok(value) if value["continues"] == true && self.carried < 6 => self.carried += 1,
+            Ok(value) if value["verified"] != false => {
+                self.failures = (0, None);
+                self.carried = 0;
+            }
+            _ => {
+                let (failed, at) = self.failures;
+                let recent = at.is_some_and(|at| at.elapsed() < Self::AFTER_FAILURE);
+                self.failures = (if recent { failed + 1 } else { 1 }, Some(Instant::now()));
+            }
+        }
+    }
     pub(crate) fn current_workflow_id(&self) -> Option<&str> {
         self.workflow_ready
             .then(|| self.workflows.back().map(|(id, _)| id.as_str()))
@@ -1529,13 +1590,25 @@ impl Runtime {
         self.observe_on(pixels, None).await
     }
     async fn observe_on(&self, pixels: bool, display: Option<u32>) -> Result<Frame> {
-        let dev = self.device.clone();
         let start = Instant::now();
-        let mut f = tokio::task::spawn_blocking(move || match display {
-            Some(id) => dev.observe_display(id, pixels),
-            None => dev.observe(pixels),
-        })
-        .await??;
+        // A window that is opening, moving or redrawing fails one read and
+        // then settles. Reading again sends no input.
+        let mut tries = 0;
+        let mut f = loop {
+            let dev = self.device.clone();
+            let read = tokio::task::spawn_blocking(move || match display {
+                Some(id) => dev.observe_display(id, pixels),
+                None => dev.observe(pixels),
+            })
+            .await?;
+            match read {
+                Err(error) if tries < 5 && agent::window_settling(&error) => {
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                result => break result?,
+            }
+        };
         f.index()?;
         self.check_observation(f, start)
     }
@@ -2356,6 +2429,22 @@ impl Runtime {
                         );
                     }
                 }
+            }
+            // The next request is often "try again" or "keep going". Without
+            // this, it starts with no idea what was tried or how far it got.
+            let unfinished = match &output {
+                Err(error) => Some(("stopped", error.to_string())),
+                Ok(value) if value["verified"] == false => value["answer"]
+                    .as_str()
+                    .map(|answer| ("unconfirmed_action", answer.to_owned())),
+                _ => None,
+            };
+            if let Some((kind, why)) = unfinished {
+                chat.remember(
+                    kind,
+                    &k.redactor.display(goal),
+                    &k.redactor.display(&format!("Not finished. {why}")),
+                );
             }
             if close_tabs.is_none() && !unresolved_close {
                 if let Some(batch) = chat.browser_tabs.as_mut() {
@@ -3179,7 +3268,33 @@ impl Run<'_> {
                     "Incomplete or oversized plan"
                 );
                 engine.event("plan",json!({"req_id":self.id,"steps":steps.iter().map(|s|c.k.redactor.display(&s.goal)).collect::<Vec<_>>()}));
-                self.desktop(c, &steps, initial_view).await
+                let single = steps.len() == 1 && self.origin != Origin::Mcp;
+                match self.desktop(c, &steps, initial_view).await {
+                    // Nothing was sent. Work it out step by step instead.
+                    Err(error)
+                        if single
+                            && [
+                                "Target is still ambiguous",
+                                "Screen changed. Discarded the action.",
+                                "The window is still loading",
+                                "A requested click was not verified",
+                            ]
+                            .iter()
+                            .any(|reason| error.to_string().starts_with(reason)) =>
+                    {
+                        self.log(
+                            "observed",
+                            "Trying another way",
+                            &error.to_string(),
+                            None,
+                            None,
+                            None,
+                        )?;
+                        self.via = c.p.executor();
+                        self.agent_loop(c, goal, None).await
+                    }
+                    result => result,
+                }
             }
             Lane::DirectToolWorkspace => {
                 let lower = goal.to_lowercase();
@@ -3283,6 +3398,26 @@ impl Run<'_> {
             }
         }
     }
+    /// A step that opened another window of the same app, which then stayed
+    /// in front, has done its job. The next step belongs in that window.
+    async fn next_window(&mut self, from: &WindowInfo) -> Result<Option<Frame>> {
+        let mut seen = None;
+        for _ in 0..8 {
+            self.ready().await?;
+            if let Ok(after) = self.engine.observe(false).await {
+                let front = (after.window.pid, after.window.id);
+                if after.window.pid != from.pid || after.restricted {
+                    return Ok(None);
+                }
+                if seen == Some(front) {
+                    return Ok((front.1 != from.id).then_some(after));
+                }
+                seen = Some(front);
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        Ok(None)
+    }
     async fn desktop(
         &mut self,
         c: &Session<'_>,
@@ -3293,7 +3428,7 @@ impl Run<'_> {
         let mut previous: Option<String> = None;
         let mut verified_steps = 0;
         let mut owner = None;
-        for (index, s) in steps.iter().enumerate() {
+        'steps: for (index, s) in steps.iter().enumerate() {
             self.step = index + 1;
             s.valid()?;
             ensure!(
@@ -3556,9 +3691,35 @@ impl Run<'_> {
                         .saturating_sub(start.elapsed())
                         .max(Duration::from_millis(4));
                     tokio::time::sleep(wait).await;
-                    let after = self
+                    let after = match self
                         .observe_feedback(&latest.window, !last && (c.p.pixels || c.p.thumbnails))
-                        .await?;
+                        .await
+                    {
+                        Err(error)
+                            if watch_button
+                                && !last
+                                && !guard::commits(&action)
+                                && error.to_string().starts_with("Input sent. Focus changed") =>
+                        {
+                            let Some(opened) = self.next_window(&latest.window).await? else {
+                                return Err(error);
+                            };
+                            self.log(
+                                "verified",
+                                &title,
+                                "Another window is in front",
+                                Some(&f),
+                                Some(&pick),
+                                Some(rect),
+                            )?;
+                            self.record_action(&action, "Window opened", &c.k.redactor);
+                            verified_steps += 1;
+                            owner = Some((opened.window.id, opened.window.pid));
+                            previous = Some(title);
+                            continue 'steps;
+                        }
+                        result => result?,
+                    };
                     let identity = after.identity();
                     if identity == original || (watch_button && after.source.contains("(partial)"))
                     {
@@ -3747,6 +3908,27 @@ impl Run<'_> {
 #[cfg(test)]
 mod asset_tests {
     use super::*;
+    #[test]
+    fn the_voice_model_cannot_retry_after_stop_or_forever() {
+        let failed = || Err(anyhow::anyhow!("No visible control matched"));
+        let mut chat = Chat::default();
+        assert!(chat.refusal().is_none());
+        chat.settled(&Err(anyhow::anyhow!("Stopped")));
+        assert_eq!(chat.refusal(), Some("Stopped"));
+        // Speaking again makes the next request the user's own.
+        chat.heard();
+        assert!(chat.refusal().is_none());
+        for _ in 0..3 {
+            chat.settled(&failed());
+            assert!(chat.refusal().is_none());
+        }
+        chat.settled(&Ok(json!({"verified":false})));
+        assert!(chat.refusal().unwrap().contains("four times"));
+        chat.heard();
+        chat.settled(&failed());
+        chat.settled(&Ok(json!({"verified":true})));
+        assert_eq!(chat.failures.0, 0);
+    }
     #[test]
     fn context_is_bounded_and_questions_do_not_trigger_actions() {
         let mut chat = Chat::default();

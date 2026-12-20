@@ -157,8 +157,78 @@ impl std::fmt::Display for Moved {
     }
 }
 impl std::error::Error for Moved {}
-fn window_settling(error: &anyhow::Error) -> bool {
-    error.to_string() == "Front window changed during capture"
+pub(super) fn window_settling(error: &anyhow::Error) -> bool {
+    let text = error.to_string();
+    // With no controls yet, Hover falls back to pixels, which fails at once
+    // without Screen Recording. The controls usually appear a moment later.
+    text == "Front window changed during capture"
+        || text.starts_with("That window closed or is still opening")
+        || text.starts_with("Screen capture unavailable")
+}
+/// Failures that happen before any input is sent. The planner can look again
+/// and choose another way, so none of them has to end the task.
+fn nothing_sent(error: &anyhow::Error) -> bool {
+    const REASONS: [&str; 23] = [
+        "Only public HTTP or HTTPS URLs",
+        "Invalid URL",
+        "Invalid app",
+        "Unsupported shortcut",
+        "Unknown shortcut",
+        "Unknown scroll direction",
+        "The model returned an unsupported action",
+        "The model could not identify a safe target",
+        "The execution model and target selector disagreed",
+        "Another window came to the front first. No destination opened.",
+        "Control outside the active window",
+        "Drop outside the active window",
+        "Drop zone covered",
+        "Drag destination is ambiguous",
+        "Target is not editable",
+        "A requested click was not matched",
+        "Different control than requested",
+        "Ambiguous control",
+        "Missing or ambiguous control",
+        "No action requested",
+        "This window has no close button",
+        "Another window of this app is in front",
+        "No visible window at the target",
+    ];
+    let text = error.to_string();
+    !error.is::<platform::Partial>() && REASONS.iter().any(|reason| text.starts_with(reason))
+}
+/// One input that went out, kept so it is not sent a second time by mistake.
+struct Sent {
+    screen: String,
+    worked: bool,
+    // The row, tab or search result that was chosen when it was sent.
+    item: Option<String>,
+    page: String,
+    asked: bool,
+}
+/// A send, delete or similar whose result has not been seen yet.
+struct Unresolved {
+    window: (u32, u64),
+    // The message, and how often it was on screen before.
+    text: Option<(String, usize)>,
+}
+fn letters(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+fn shown(f: &Frame, text: &str) -> usize {
+    let all = f.spans.iter().map(|s| letters(&s.text)).collect::<String>();
+    all.matches(text).count()
+}
+/// What to look for in the conversation after sending this.
+fn posted_text(action: &Action) -> Option<String> {
+    match &action.gesture {
+        Gesture::Type { text, submit: true } => {
+            Some(letters(text).chars().take(80).collect::<String>()).filter(|s| s.len() >= 8)
+        }
+        _ => None,
+    }
 }
 impl Run<'_> {
     pub(super) async fn agent_observation(
@@ -170,27 +240,27 @@ impl Run<'_> {
         self.check_agent_frame(frame).await
     }
     async fn agent_read(&mut self, pixels: bool, expected: Option<(u32, u64)>) -> Result<Frame> {
-        // A window that has just opened can still be moving or changing its
-        // title, which fails one read. Read again for about a second. This
-        // sends no input, and the expected window is still checked below.
+        // An app that was just launched can be in front before its first
+        // window is. Wait for it. This sends no input.
         let mut reads = 0;
-        let frame = loop {
+        loop {
             self.ready().await?;
-            match self.engine.observe(pixels).await {
-                Err(error) if reads < 4 && window_settling(&error) => {
+            let frame = self.engine.observe(pixels).await?;
+            match expected {
+                Some((pid, 0)) if frame.window.pid != pid && reads < 12 => {
                     reads += 1;
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
-                result => break result?,
+                Some((pid, id)) => {
+                    ensure!(
+                        frame.window.pid == pid && (id == 0 || frame.window.id == id),
+                        "Focus changed. I stopped before working in a different window."
+                    );
+                    return Ok(frame);
+                }
+                None => return Ok(frame),
             }
-        };
-        if let Some((pid, id)) = expected {
-            ensure!(
-                frame.window.pid == pid && (id == 0 || frame.window.id == id),
-                "Focus changed. I stopped before working in a different window."
-            );
         }
-        Ok(frame)
     }
     pub(super) async fn check_agent_frame(&mut self, frame: Frame) -> Result<Frame> {
         ensure!(
@@ -214,7 +284,14 @@ impl Run<'_> {
     ) -> Result<Value> {
         let engine = self.engine;
         let mut history = Vec::<String>::new();
-        let mut actions = HashSet::new();
+        // Every input sent, the screen it was sent to, and whether it worked.
+        let mut actions = HashMap::<String, Vec<Sent>>::new();
+        // The row, tab or search result chosen last.
+        let mut item = None::<String>;
+        // Apps this task started in, opened, or was allowed to work in.
+        let mut apps = HashSet::<u32>::new();
+        let mut failures = Vec::<String>::new();
+        let mut idle = false;
         let mut launches = HashSet::new();
         let mut expected = None;
         let mut waits = 0;
@@ -222,24 +299,93 @@ impl Run<'_> {
         let mut last_verified = false;
         let mut moved = 0;
         // A window where something was sent and the result is still unknown.
-        let mut unresolved = None;
+        let mut unresolved = None::<Unresolved>;
         let mut looked_up = false;
         let current_view = references_current_view(goal);
         let navigation_first = initial_view.is_none() && wants_navigation(goal) && !current_view;
         let mut cached_after = initial_view;
-        for turn in 1..=12 {
+        // Nothing was sent, so this is not the end of the task. Tell the
+        // planner why and let it choose another way, within limits.
+        macro_rules! another_way {
+            ($why:expr) => {{
+                let why = c.k.redactor.display(&$why.to_string());
+                let same = failures.iter().filter(|seen| **seen == why).count();
+                failures.push(why.clone());
+                ensure!(same < 2 && failures.len() <= 8, "{why}");
+                self.log("observed", "Trying another way", &why, None, None, None)?;
+                history.push(format!("Nothing was sent. {why}"));
+                continue;
+            }};
+        }
+        const TURNS: usize = 24;
+        // The speech service waits 90 seconds for an answer. Hand over before
+        // that, so a long task carries on in the next call instead of failing.
+        const CALL: Duration = Duration::from_secs(55);
+        let began = Instant::now();
+        for turn in 1..=TURNS {
             self.ready().await?;
+            if self.origin == Origin::Voice && began.elapsed() > CALL && unresolved.is_none() {
+                let so_far = history
+                    .iter()
+                    .filter(|line| line.starts_with("Sent once"))
+                    .map(|line| short(line, 110))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.log(
+                    "observed",
+                    "Still working",
+                    "Carrying on in another call",
+                    None,
+                    None,
+                    None,
+                )?;
+                return Ok(json!({
+                    "answer": format!("Not finished yet, and nothing is wrong. Call run_desktop_task again now with the same goal to carry on from here. Done so far: {}", short(&so_far, 900)),
+                    "steps":count,"verified":false,"continues":true
+                }));
+            }
             self.step = count + 1;
             let observed = if turn == 1 && navigation_first {
                 None
             } else if let Some(prev) = cached_after.take() {
                 Some(prev)
             } else {
-                Some(
-                    self.agent_observation(c.p.pixels || c.p.thumbnails, expected)
-                        .await?,
-                )
+                // A step often opens another window, so that is not a reason to
+                // stop. Say which window it is and let the planner judge.
+                let launched = expected.filter(|(_, id)| *id == 0);
+                let frame = self
+                    .agent_observation(c.p.pixels || c.p.thumbnails, launched)
+                    .await?;
+                if expected.is_some_and(|(pid, id)| {
+                    id != 0 && (pid, id) != (frame.window.pid, frame.window.id)
+                }) {
+                    history.push(format!(
+                        "A different window is in front now: {} “{}”. If the last step was meant to open it, carry on there. If not, go back to the right app first. Never type or click in a window the goal doesn't involve.",
+                        c.k.redactor.display(&frame.window.app),
+                        c.k.redactor.display(&frame.window.title)
+                    ));
+                }
+                Some(frame)
             };
+            if let Some(f) = &observed {
+                let front = (f.window.pid, f.window.id);
+                expected = Some(front);
+                if apps.is_empty() {
+                    apps.insert(front.0);
+                }
+                // A slow message can appear a few looks later.
+                if unresolved.as_ref().is_some_and(|wait| {
+                    wait.window == front
+                        && wait
+                            .text
+                            .as_ref()
+                            .is_some_and(|(text, before)| shown(f, text) > *before)
+                }) {
+                    unresolved = None;
+                    last_verified = true;
+                    history.push("The message you sent is now visible. It went through.".into());
+                }
+            }
             self.tick = Some(Instant::now());
             let clean = observed.as_ref().map(|f| {
                 let mut copy = Frame {
@@ -354,8 +500,8 @@ impl Run<'_> {
                                 .as_ref()
                                 .and_then(|p| click(p).or_else(|| loading(p)))
                             {
-                                Some(mv) => mv,
-                                None => planner.await?,
+                                Some(mv) => Ok(mv),
+                                None => planner.await,
                             },
                         )
                     }
@@ -369,12 +515,12 @@ impl Run<'_> {
                                 None
                             } else {
                                 Some(match suggestion.as_ref().and_then(|p| click(p).or_else(|| loading(p))) {
-                                    Some(mv) => mv,
-                                    None => planner.await?,
+                                    Some(mv) => Ok(mv),
+                                    None => planner.await,
                                 })
                             }
                         }
-                        result=&mut planner=>Some(result?),
+                        result=&mut planner=>Some(result),
                     }
                 };
                 (mv, suggestion)
@@ -389,6 +535,10 @@ impl Run<'_> {
                     expected = Some((view.window.pid, view.window.id));
                 }
                 continue;
+            };
+            let mv = match mv {
+                Err(error) if nothing_sent(&error) => another_way!(error),
+                result => result?,
             };
             let (mut step, hint, choice) = match mv {
                 AgentMove::Clarify { question } => {
@@ -409,12 +559,22 @@ impl Run<'_> {
                         !answer.trim().is_empty(),
                         "The model returned an empty reply"
                     );
-                    ensure!(
-                        count > 0,
-                        "The execution model stopped without taking any action."
-                    );
+                    if count == 0 {
+                        // It may already be done, or be impossible. Ask once
+                        // more, then pass on the explanation.
+                        if !idle && observed.is_some() {
+                            idle = true;
+                            history.push("Nothing has been done yet. If any step can still be tried, take it now. If the goal was already met or cannot be reached, return done and say why.".into());
+                            continue;
+                        }
+                        let reply = c.k.redactor.display(&answer);
+                        self.log("complete", "No action taken", &reply, None, None, None)?;
+                        return Ok(
+                            json!({"answer":format!("I took no action. {reply}"),"steps":0,"verified":false}),
+                        );
+                    }
                     if count < required_actions(goal)
-                        && turn < 12
+                        && turn < TURNS
                         && !history.last().is_some_and(|s| s.starts_with("Incomplete:"))
                     {
                         history.push("Incomplete: a launch alone does not complete the requested steps. Use the observed window to continue, never repeat the launch.".into());
@@ -474,23 +634,33 @@ impl Run<'_> {
                         _ => unreachable!(),
                     };
                     let explicit = launch_allowed_by_goal(goal, &nav);
-                    ensure!(
-                        !current_view || explicit,
-                        "I couldn't identify the requested target on the current page."
-                    );
-                    ensure!(
-                        launches.insert(nav.target().trim().to_lowercase()),
-                        "I already requested that destination. I won’t open it twice."
-                    );
-                    if count > 0 && matches!(nav.destination, navigation::Destination::App(_)) {
-                        ensure!(
-                            explicit,
-                            "Stopped before switching to an unrequested application."
+                    if current_view && !explicit {
+                        another_way!(
+                            "I couldn't identify the requested target on the current page."
                         );
                     }
-                    let receipt = self
+                    let place = nav.target().trim().to_lowercase();
+                    if !launches.insert(place.clone()) {
+                        another_way!(
+                            "I already requested that destination. I won’t open it twice."
+                        );
+                    }
+                    if count > 0
+                        && !explicit
+                        && matches!(nav.destination, navigation::Destination::App(_))
+                    {
+                        another_way!("Stopped before switching to an unrequested application.");
+                    }
+                    let receipt = match self
                         .launch(c, nav.clone(), observed.as_ref(), plan_ms, explicit)
-                        .await?;
+                        .await
+                    {
+                        Err(error) if nothing_sent(&error) => {
+                            launches.remove(&place);
+                            another_way!(error)
+                        }
+                        result => result?,
+                    };
                     if receipt.preview
                         || (!has_followup(goal)
                             && navigation_first
@@ -526,6 +696,7 @@ impl Run<'_> {
                         );
                     }
                     expected = Some((pid, 0));
+                    apps.insert(pid);
                     last_verified = receipt.value["verified"] == true;
                     count += 1;
                     history.push(format!(
@@ -538,10 +709,9 @@ impl Run<'_> {
                 }
                 AgentMove::Scroll { direction, .. } => {
                     let dir = direction.to_lowercase();
-                    ensure!(
-                        matches!(dir.as_str(), "up" | "down"),
-                        "Unknown scroll direction"
-                    );
+                    if !matches!(dir.as_str(), "up" | "down") {
+                        another_way!("Unknown scroll direction. Use up or down.");
+                    }
                     (
                         Step::new(format!("Scroll {dir}")),
                         None,
@@ -606,7 +776,10 @@ impl Run<'_> {
             };
             let mut f = observed.context("The requested destination isn’t open. No input sent.")?;
             let view = clean.as_ref().context("No window available")?;
-            step.valid()?;
+            match step.valid() {
+                Err(error) if nothing_sent(&error) => another_way!(error),
+                result => result?,
+            }
             ensure!(
                 !c.k.redactor.secret(&serde_json::to_string(&step)?)
                     && !step
@@ -640,44 +813,114 @@ impl Run<'_> {
                 }) {
                     Some(p) => p,
                     None => {
-                        self.resolve_agent_pick(c, view, &step, hint.as_deref())
-                            .await?
+                        match self
+                            .resolve_agent_pick(c, view, &step, hint.as_deref())
+                            .await
+                        {
+                            Err(error) if nothing_sent(&error) => another_way!(error),
+                            result => result?,
+                        }
                     }
                 },
             };
             f.clocks.decision = elapsed(start);
-            ensure!(
-                !matches!(
-                    pick.choice.as_str(),
-                    "wait_loading" | "step_complete" | "escalate_planner"
-                ),
-                "The requested target wasn’t confirmed. No input sent."
-            );
-            let action = Action::resolve(view, &step, &pick)?;
+            if matches!(
+                pick.choice.as_str(),
+                "wait_loading" | "step_complete" | "escalate_planner"
+            ) {
+                another_way!(format!(
+                    "No visible control matched “{}”. Use an element id from screen.elements. If it isn't listed, scroll, use the window's search field, or move with the keyboard.",
+                    short(&step.goal, 120)
+                ));
+            }
+            let action = match Action::resolve(view, &step, &pick) {
+                Err(error) if nothing_sent(&error) => another_way!(error),
+                result => result?,
+            };
             // Do not count waits or summaries as actions. Prevent the same input
             // being sent twice, even across cosmetic page changes or new model IDs.
+            let types = matches!(action.gesture, Gesture::Type { .. });
+            let enter = matches!(action.gesture, Gesture::Enter)
+                || matches!(&action.gesture, Gesture::Shortcut { key } if key == "enter");
+            // Return after typing in a search box only runs the search.
+            let commits = guard::commits(&action) && !(looked_up && enter);
+            let here = (f.window.pid, f.window.id);
             let key = signature((
-                &f.window.pid,
-                &f.window.id,
+                f.window.pid,
+                // The same message is a repeat in any window of this app.
+                if commits { 0 } else { f.window.id },
                 &action.gesture,
                 &action.target.label,
                 &action.target.role,
+                // Return sends whatever was typed.
+                if enter { f.field_digest.as_str() } else { "" },
             ));
-            let types = matches!(action.gesture, Gesture::Type { .. });
-            // Return after typing in a search box only runs the search.
-            let commits =
-                guard::commits(&action) && !(looked_up && matches!(action.gesture, Gesture::Enter));
-            let here = (f.window.pid, f.window.id);
             ensure!(
-                unresolved != Some(here)
+                unresolved.as_ref().is_none_or(|wait| wait.window != here)
                     || !(commits || (types && !guard::looks_up(&action.target))),
                 "I sent that once but couldn’t confirm it went through, so I stopped before sending anything else. Check the window."
             );
-            let repeatable = matches!(action.gesture, Gesture::Scroll { .. });
-            ensure!(
-                actions.insert(key.clone()) || repeatable,
-                "Already sent this action once. I stopped before repeating it."
-            );
+            let now = Sent {
+                screen: guard::calm(&f),
+                worked: false,
+                item: item.clone(),
+                page: guard::place(&f),
+                asked: guard::asks(&f),
+            };
+            let clicks = matches!(action.gesture, Gesture::Click | Gesture::Double);
+            let repeats = !matches!(action.gesture, Gesture::Scroll { .. })
+                && actions.get(&key).is_some_and(|all| {
+                    let Some(last) = all.last() else { return false };
+                    if !last.worked {
+                        return true;
+                    }
+                    if !commits {
+                        return last.screen == now.screen;
+                    }
+                    // The screen always changes after a send or a delete, so
+                    // that proves nothing. Accept the answer to "Are you
+                    // sure?", or another item chosen since.
+                    let confirms = clicks && now.asked && !last.asked;
+                    let another = now.item.is_some() && all.iter().all(|s| s.item != now.item);
+                    let moved_on = enter && all.iter().all(|s| s.page != now.page);
+                    !(confirms || another || moved_on)
+                });
+            if repeats {
+                another_way!(if commits {
+                    "Already did this once for the current item. To do it for another one, select that one first. If that was the last one, finish."
+                } else {
+                    "Already sent this action once. I stopped before repeating it."
+                });
+            }
+            if self.mode.drives_desktop() {
+                // Something else can come to the front by itself. Typing or
+                // sending there needs a yes, unless the request named it.
+                if (commits || types)
+                    && !apps.contains(&here.0)
+                    && !goal
+                        .to_lowercase()
+                        .contains(&f.window.app.trim().to_lowercase())
+                {
+                    self.ask_first(
+                        c,
+                        &f,
+                        &action,
+                        "This is a different app from the one this task started in.",
+                    )
+                    .await?;
+                    apps.insert(here.0);
+                }
+                // An earlier request in this conversation may have sent it.
+                if commits && self.already_sent(&key) {
+                    self.ask_first(
+                        c,
+                        &f,
+                        &action,
+                        "Hover already did this a moment ago. Approve only to do it again.",
+                    )
+                    .await?;
+                }
+            }
             let result = match self
                 .execute_agent_action(c, &mut f, &step, &pick, &action)
                 .await
@@ -685,8 +928,6 @@ impl Run<'_> {
                 Err(error) if moved < 3 && error.is::<Moved>() => {
                     // Nothing was sent. Read the window again and choose again.
                     moved += 1;
-                    actions.remove(&key);
-                    expected = Some((f.window.pid, f.window.id));
                     self.log(
                         "observed",
                         "The window changed first",
@@ -698,42 +939,185 @@ impl Run<'_> {
                     history.push("The window changed before the last choice was sent, so nothing was sent. Choose again from this window.".into());
                     continue;
                 }
-                result => result?,
+                Err(error) if nothing_sent(&error) => another_way!(error),
+                Err(error) => match error.downcast_ref::<platform::Partial>() {
+                    // Only the click that focuses the field went out. Clicking
+                    // a text field again is harmless.
+                    Some(part) if types && !part.typed => {
+                        another_way!(format!(
+                            "I clicked “{}” but it did not take the typing, so nothing was typed. {part}",
+                            short(&action.target.label, 80)
+                        ))
+                    }
+                    // Some of it was typed. Look at the window, never resend.
+                    Some(part) if types => {
+                        let why = c.k.redactor.display(&part.to_string());
+                        self.log(
+                            "unverified",
+                            "Typing was interrupted",
+                            &why,
+                            Some(&f),
+                            Some(&pick),
+                            Some(action.target.rect),
+                        )?;
+                        if commits {
+                            self.remember_sent(&key);
+                            unresolved = Some(Unresolved {
+                                window: here,
+                                text: posted_text(&action).map(|text| {
+                                    let before = shown(&f, &text);
+                                    (text, before)
+                                }),
+                            });
+                        }
+                        actions.entry(key).or_default().push(now);
+                        last_verified = false;
+                        looked_up = false;
+                        count += 1;
+                        history.push(format!("Typing was interrupted partway: {why} Some of the text may already be in the field. Check what it holds before anything else."));
+                        continue;
+                    }
+                    _ => return Err(error),
+                },
+                Ok(result) => result,
             };
             if let Some(preview) = result {
                 return Ok(preview);
             }
-            let (verified_change, after_frame) =
-                self.verify_agent_action(c, &mut f, &action, &pick).await?;
+            // Recorded before the check, so a later request knows about it even
+            // if this one is stopped while waiting for the result.
+            if commits && (types || enter) {
+                self.remember_sent(&key);
+            }
+            let (verified_change, after_frame) = match self
+                .verify_agent_action(c, &mut f, &action, &pick, commits)
+                .await
+            {
+                Ok(seen) => seen,
+                Err(error) => {
+                    if commits {
+                        self.remember_sent(&key);
+                    }
+                    return Err(error);
+                }
+            };
             last_verified = verified_change;
+            if commits && !verified_change {
+                self.remember_sent(&key);
+            }
+            actions.entry(key).or_default().push(Sent {
+                worked: verified_change,
+                ..now
+            });
+            if clicks && !commits && !action.target.editable {
+                item = Some(signature((
+                    &action.target.label,
+                    &action.target.context,
+                    action.target.rect,
+                )));
+            } else if types && guard::looks_up(&action.target) {
+                item = Some(signature(&action.gesture));
+            } else if matches!(&action.gesture, Gesture::Shortcut { key } if matches!(key.as_str(), "up" | "down"))
+            {
+                item = Some(format!("moved {turn}"));
+            }
+            failures.clear();
             looked_up = types && guard::looks_up(&action.target);
+            let landed = (after_frame.window.pid, after_frame.window.id);
             if commits {
-                // Landing on another page is also an answer.
-                unresolved =
-                    (!verified_change && guard::same_page(&f, &after_frame)).then_some(here);
+                // Landing on another page of the same window is also an answer.
+                // Another window in front is not: the result is still unknown.
+                if !verified_change && (landed != here || guard::same_page(&f, &after_frame)) {
+                    unresolved = Some(Unresolved {
+                        window: here,
+                        text: posted_text(&action).map(|text| {
+                            let before = shown(&f, &text);
+                            (text, before)
+                        }),
+                    });
+                } else if unresolved.as_ref().is_some_and(|wait| wait.window == here) {
+                    unresolved = None;
+                }
             }
             let unchanged = guard::calm(&after_frame) == guard::calm(&f);
+            let opened = (landed != here).then(|| {
+                c.k.redactor.display(&format!(
+                    "{} “{}”",
+                    after_frame.window.app, after_frame.window.title
+                ))
+            });
+            let switched = guard::switched(&f, &after_frame, &action.target);
             if !(c.p.pixels || c.p.thumbnails) {
                 cached_after = Some(after_frame);
             }
             count += 1;
             waits = 0;
-            expected = Some((f.window.pid, f.window.id));
+            expected = Some(landed);
             history.push(format!(
                 "Sent once: {}. {}",
                 c.k.redactor.display(&action.label()),
-                if last_verified {
-                    "Control changed."
+                if let Some(window) = opened {
+                    format!("Another window came to the front: {window}. Check that it is the one this step was meant to open.")
+                } else if last_verified {
+                    match &switched {
+                        Some(state) => format!("{state}."),
+                        None => "Control changed.".into(),
+                    }
                 } else if unchanged {
-                    "Nothing visible changed. Do not repeat it. Use another control, or say what is blocking."
+                    "Nothing visible changed. Do not repeat it. Use another control, or say what is blocking.".into()
                 } else {
-                    "Window changed. Check the result before continuing."
+                    "Window changed. Check the result before continuing.".into()
                 }
             ));
         }
         bail!("Step limit reached after {count} actions. The goal is still unconfirmed.")
     }
 
+    fn already_sent(&self, key: &str) -> bool {
+        self.chat
+            .is_some_and(|chat| chat.lock().unwrap().already_sent(key))
+    }
+    fn remember_sent(&self, key: &str) {
+        if let Some(chat) = self.chat {
+            chat.lock().unwrap().remember_sent(key);
+        }
+    }
+    /// Ask before one step, whatever the approval setting is.
+    async fn ask_first(
+        &mut self,
+        c: &Session<'_>,
+        f: &Frame,
+        action: &Action,
+        reason: &str,
+    ) -> Result<()> {
+        let label = c.k.redactor.display(&action.label());
+        let place = c.k.redactor.display(&f.window.app);
+        self.log(
+            "review",
+            &label,
+            reason,
+            None,
+            None,
+            Some(action.target.rect),
+        )?;
+        let waiting = Instant::now();
+        self.review(Review {
+            nonce: Uuid::new_v4().to_string(),
+            req_id: self.id.clone(),
+            label,
+            context: short(&place, 360),
+            reason: reason.into(),
+            details: format!("{}\n{place}", action.description()),
+            probability: 0.,
+            rect: action.target.rect,
+            expires: review_expiry(),
+        })
+        .await?;
+        if let Some(t) = self.tick.as_mut() {
+            *t += waiting.elapsed()
+        }
+        Ok(())
+    }
     async fn resolve_agent_pick(
         &mut self,
         c: &Session<'_>,
@@ -853,7 +1237,16 @@ impl Run<'_> {
         let visual = matches!(action.target.role.as_str(), "ocr" | "grid");
         let mut latest = self
             .agent_read(visual, Some((f.window.pid, f.window.id)))
-            .await?;
+            .await
+            .map_err(|error| {
+                let retry = error.to_string().starts_with("Focus changed")
+                    && !matches!(verdict, Verdict::Confirm(_));
+                if retry {
+                    Moved.into()
+                } else {
+                    error
+                }
+            })?;
         self.known(&mut latest);
         let same = if action.target.role == "GrokComposer" {
             // Feeds and counters can refresh independently of this form. The native
@@ -900,35 +1293,61 @@ impl Run<'_> {
         before: &mut Frame,
         action: &Action,
         pick: &Pick,
+        commits: bool,
     ) -> Result<(bool, Frame)> {
         let start = Instant::now();
         let original = guard::calm(before);
         let mut last = None;
         let mut latest = None;
         let mut held: Option<(String, Instant)> = None;
+        let mut elsewhere = None;
         // A sent message leaves the box and shows up in the conversation.
-        let letters = |s: &str| {
-            s.chars()
-                .filter(|c| c.is_alphanumeric())
-                .flat_map(char::to_lowercase)
-                .collect::<String>()
-        };
-        let shown = |f: &Frame, text: &str| {
-            let all = f.spans.iter().map(|s| letters(&s.text)).collect::<String>();
-            all.matches(text).count()
-        };
-        let sent = match &action.gesture {
-            Gesture::Type { text, submit: true } => {
-                Some(letters(text).chars().take(80).collect::<String>()).filter(|s| s.len() >= 8)
-            }
-            _ => None,
-        };
+        let sent = posted_text(action);
+        // "Delete" that opens "Are you sure?" has worked, and nothing is
+        // deleted yet.
+        let can_ask = commits
+            && matches!(action.gesture, Gesture::Click | Gesture::Double)
+            && !guard::asks(before);
+        let question = |after: &Frame| can_ask && guard::asks(after);
         let label = c.k.redactor.display(&action.label());
         for ms in [50, 140, 290, 510, 850, 1350, 2100] {
             tokio::time::sleep(Duration::from_millis(ms).saturating_sub(start.elapsed())).await;
-            let after = self
-                .agent_observation(false, Some((before.window.pid, before.window.id)))
-                .await?;
+            let after = self.agent_observation(false, None).await?;
+            let front = (after.window.pid, after.window.id);
+            if front != (before.window.pid, before.window.id) {
+                // Opening or closing a window is often the point of a step. Once
+                // the same one stays in front, it is the result.
+                if elsewhere == Some(front) {
+                    before.clocks.feedback = elapsed(start);
+                    let closes = matches!(&action.gesture, Gesture::Shortcut { key }
+                        if matches!(key.as_str(), "quit_app" | "close_window" | "close_tab"));
+                    let same_app = after.window.pid == before.window.pid;
+                    let worked = if closes {
+                        // Something else in front does not prove it closed.
+                        self.engine.device.window_open(&before.window) != Some(true)
+                    } else if commits {
+                        // It may have come to the front by itself.
+                        same_app && question(&after)
+                    } else {
+                        same_app
+                    };
+                    self.log(
+                        if worked { "verified" } else { "changed" },
+                        &label,
+                        "Another window is in front",
+                        Some(before),
+                        Some(pick),
+                        Some(action.target.rect),
+                    )?;
+                    return Ok((worked, after));
+                }
+                elsewhere = Some(front);
+                last = None;
+                held = None;
+                latest = Some((true, after));
+                continue;
+            }
+            elsewhere = None;
             let identity = guard::calm(&after);
             if after.source.contains("(partial)") || identity == original {
                 last = None;
@@ -936,8 +1355,12 @@ impl Run<'_> {
                 latest = Some((false, after));
                 continue;
             }
-            let gone = matches!(action.gesture, Gesture::Click | Gesture::Double)
-                && before.lost_target(&after, &action.target);
+            let clicked = matches!(action.gesture, Gesture::Click | Gesture::Double);
+            let gone = clicked && before.lost_target(&after, &action.target);
+            let switched = clicked
+                .then(|| guard::switched(before, &after, &action.target))
+                .flatten();
+            let removed = clicked && guard::removed(before, &after, &action.target);
             let typed = matches!(action.gesture, Gesture::Type { submit: false, .. })
                 && !after.field_digest.is_empty()
                 && after.field_digest != before.field_digest;
@@ -945,7 +1368,13 @@ impl Run<'_> {
                 after.field_digest == before.field_digest
                     && shown(&after, text) > shown(before, text)
             });
-            let outcome = if gone {
+            let outcome = if question(&after) {
+                Some("It asks to confirm")
+            } else if let Some(state) = &switched {
+                Some(state.as_str())
+            } else if removed {
+                Some("Item removed")
+            } else if gone {
                 Some("Control changed")
             } else if typed {
                 Some("Field changed")
