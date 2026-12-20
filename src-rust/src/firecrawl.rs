@@ -340,6 +340,9 @@ impl Research<'_> {
             result["success"] != false,
             "Firecrawl could not complete this request"
         );
+        if let Some(used) = crate::meter::firecrawl(op, &result) {
+            crate::meter::record("firecrawl", used);
+        }
         Ok(result)
     }
     /// Interactive searches get citations up front. Enrich the leading pages

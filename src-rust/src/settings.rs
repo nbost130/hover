@@ -115,6 +115,19 @@ pub enum Speech {
     Gemini4,
     Text,
 }
+impl Speech {
+    /// The provider name used in the local usage log.
+    pub fn meter_name(self) -> &'static str {
+        match self {
+            Self::Fish => "fish_live3",
+            Self::FishRealtime => "fish_realtime",
+            Self::Gemini => "gemini_live1",
+            Self::Duplex => "gemini_duplex",
+            Self::Gemini4 => "gemini4_live",
+            Self::Text => "text",
+        }
+    }
+}
 #[derive(Debug, Default, Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Protocol {

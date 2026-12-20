@@ -30,6 +30,8 @@ const accessMessages = {
   screen_context: 'Enable screen access in Desktop setup.',
   screen_recording: 'Check Screen Recording in Desktop setup.',
   browser_source: 'Bring the original browser window to the front and try again.',
+  screen_blocked: 'Safety filter refused this window. Permissions are fine.',
+  window_changed: 'The window changed, so Hover stopped. Try again.',
   desktop_busy: 'The previous task is still closing.',
   desktop_target: 'Specify the tabs or windows you mean.',
   tool_input: 'The tool needs corrected arguments.',

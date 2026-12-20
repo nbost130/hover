@@ -1453,16 +1453,30 @@ impl Desktop {
                     matches!(rt.preferences().voice, Speech::Fish | Speech::Duplex),
                     "This session owns no browser tools"
                 );
-                return self
+                let name = arg(&data, "name")?;
+                let result = self
                     .voice
                     .tool(
                         rt,
                         arg(&data, "id")?,
                         arg(&data, "callId")?,
-                        arg(&data, "name")?,
+                        name,
                         data["args"].clone(),
                     )
                     .await;
+                // The Fish client replaces every failure with one vague line.
+                // Hand it the fixed explanation when there is one, so the
+                // agent can say what happened. Raw errors still stay here.
+                if rt.preferences().voice == Speech::Fish {
+                    if let Some((_, why)) = result
+                        .as_ref()
+                        .err()
+                        .and_then(|error| crate::voice::access_error(name, error))
+                    {
+                        return Ok(json!({"error":why}));
+                    }
+                }
+                return result;
             }
             _ if label != "console" => bail!("Open the console for this control"),
             "ui_ack" => rt.ui.ack(arg(&data, "reqId")?, data["acked"] == true)?,
@@ -1808,6 +1822,7 @@ fn startup(app: &AppHandle) -> Result<()> {
     if prefs.agent_id.is_empty() {
         prefs.agent_id = keys.agent.clone();
     }
+    crate::meter::enable(&dir);
     let device = Arc::new(Native);
     let h = app.clone();
     let rt = Arc::new(Runtime::new(

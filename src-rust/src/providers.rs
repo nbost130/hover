@@ -348,6 +348,30 @@ pub(crate) fn codex_command(c: &mut Command, p: &Prefs, persistent: bool) {
         c.args(["--disable", feature]);
     }
 }
+/// The reply from Claude CLI JSON output, with its token counts metered.
+fn claude_result(out: &str) -> Result<String> {
+    let result = out
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|m| m["type"] == "result")
+        .context("No Claude response")?;
+    crate::meter::record("claude", crate::meter::claude(&result));
+    ensure!(result["is_error"] != true, "No Claude response");
+    result["result"]
+        .as_str()
+        .map(|reply| reply.trim().to_owned())
+        .context("No Claude response")
+}
+#[test]
+fn claude_json_output_yields_only_a_successful_reply() {
+    let ok = r#"{"type":"result","is_error":false,"result":" READY\n","usage":{}}"#;
+    assert_eq!(claude_result(ok).unwrap(), "READY");
+    let stream = format!("{}\n{ok}", r#"{"type":"system"}"#);
+    assert_eq!(claude_result(&stream).unwrap(), "READY");
+    assert!(claude_result(r#"{"type":"result","is_error":true,"result":"Limit"}"#).is_err());
+    assert!(claude_result("plain text").is_err());
+}
 async fn subscription(
     name: &str,
     k: &Keys,
@@ -403,16 +427,12 @@ async fn subscription(
                     return Err(err);
                 }
             };
-            return out
-                .lines()
-                .rev()
-                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                .find(|m| m["type"] == "result" && m["is_error"] != true)
-                .and_then(|m| m["result"].as_str().map(str::to_owned))
-                .context("No Claude response");
+            return claude_result(&out);
         }
+        c.args(["--output-format", "json"]);
     }
     match pipe(c, prompt, 90).await {
+        Ok(out) if name == "claude" => claude_result(&out),
         Ok(out) => Ok(out),
         Err(err) => {
             accounts::clear_auth_cache();
@@ -444,6 +464,10 @@ pub async fn generate(
         if output.is_err() { "failed" } else { "" },
     );
     let output = output?;
+    // Claude calls are metered with token counts where the reply is read.
+    if p.vessel != Vessel::Claude {
+        crate::meter::record("model", json!({"model":p.executor()}));
+    }
     let answer = output.rsplit("</think>").next().unwrap_or("").trim();
     ensure!(
         !answer.is_empty() && answer.len() < 100_000,
