@@ -1300,7 +1300,9 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
         NSUInteger rowDepth = 0;
         // The part of the window the current list or page is shown in.
         CGRect clip = bounds;
-        NSUInteger clipDepth = 0;
+        NSMutableArray *clips = [NSMutableArray new];
+        // Every switch and menu, with or without a name.
+        NSMutableArray *switches = [NSMutableArray new];
         // Switches and menus are often unnamed, with their name on the same line.
         NSMutableArray *unnamed = [NSMutableArray new];
         static NSSet *valued;
@@ -1382,13 +1384,13 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             BOOL enabled = !([v[7] isKindOfClass:NSNumber.class] && ![v[7] boolValue]);
             // Everything inside a row is read before the stack shrinks below
             // where it was when the row was taken off it. The same goes for a list.
-            if (stack.count < clipDepth) {
-                clip = bounds;
-                clipDepth = 0;
+            while (clips.count && stack.count < [clips.lastObject[0] unsignedIntegerValue]) {
+                clip = [clips.lastObject[1] rectValue];
+                [clips removeLastObject];
             }
             if ([role isEqual:@"AXScrollArea"] && visible) {
-                clip = CGRectIntersection(bounds, r);
-                clipDepth = stack.count;
+                [clips addObject:@[ @(stack.count), [NSValue valueWithRect:clip] ]];
+                clip = CGRectIntersection(clip, r);
             }
             if ([role isEqual:@"AXRow"]) {
                 unnamedRow = visible && enabled && !label.length;
@@ -1417,6 +1419,8 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                                      : (set == 0 ? (radio ? @"not selected" : @"off") : @"mixed");
                 } else if (valText.length && ![valText isEqual:label])
                     state = valText.length > 80 ? [valText substringToIndex:80] : valText;
+                if (visible && switches.count < 240)
+                    [switches addObject:box(r)];
                 if (visible && enabled && !label.length && unnamed.count < 60)
                     [unnamed addObject:@{@"role" : role, @"rect" : box(r), @"state" : state}];
             }
@@ -1458,10 +1462,9 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                 name = span[@"text"];
             }
             // A name belongs to the first switch after it, not to the next column.
-            for (NSDictionary *other in unnamed) {
-                NSDictionary *place = other[@"rect"];
+            for (NSDictionary *place in switches) {
                 double x = [place[@"x"] doubleValue], y = [place[@"y"] doubleValue];
-                if (other != item && x > nearest && x < left && middle >= y &&
+                if (x > nearest && x < left && middle >= y &&
                     middle <= y + [place[@"h"] doubleValue])
                     name = nil;
             }
@@ -1771,6 +1774,18 @@ static char *picture(CGImageRef image, CGRect place, bool ocr, bool needJpeg) {
         return NULL;
     return encoded(@{@"jpeg" : [data base64EncodedStringWithOptions:0], @"digest" : @"", @"words" : words});
 }
+// The text in a picture that is about to leave this Mac.
+char *rd_picture_text(const char *jpeg) {
+    @autoreleasepool {
+        NSData *data = [[NSData alloc] initWithBase64EncodedString:@(jpeg) options:0];
+        CGImageSourceRef source = data ? CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL) : NULL;
+        if (!source)
+            return NULL;
+        id image = CFBridgingRelease(CGImageSourceCreateImageAtIndex(source, 0, NULL));
+        CFRelease(source);
+        return image ? picture((__bridge CGImageRef)image, CGRectMake(0, 0, 1, 1), true, false) : NULL;
+    }
+}
 // The whole display, with only the windows on the list drawn. The desktop, the
 // menu bar, notifications and Hover itself are left out.
 char *rd_screen(const unsigned int *windows, int count, double x, double y, double w, double h) {
@@ -1789,6 +1804,12 @@ char *rd_screen(const unsigned int *windows, int count, double x, double y, doub
             config.height = (size_t)round(place.size.height * scale);
             config.showsCursor = NO;
             config.scalesToFit = YES;
+            // A window opened by a listed one after the listing is not approved.
+            if (@available(macOS 14.2, *)) {
+                config.includeChildWindows = NO;
+            } else {
+                return NULL;
+            }
             id image = screenRegion(approved, place, config);
             return image ? picture((__bridge CGImageRef)image, place, true, true) : NULL;
         }
@@ -2192,7 +2213,7 @@ bool rd_text_focus(int pid, unsigned int wid, double x, double y) {
         // A field can shift a little once it has the focus. Keep this below the
         // distance from the middle of one field to the edge of the next.
         if ([textRoles containsObject:role])
-            return CGRectContainsPoint(CGRectInset(r, -10, -10), CGPointMake(x, y));
+            return CGRectContainsPoint(CGRectInset(r, -6, -6), CGPointMake(x, y));
         if ([groupRoles containsObject:role]) {
             return r.size.width > 1 && r.size.height > 1 && CGRectContainsPoint(r, CGPointMake(x, y));
         }

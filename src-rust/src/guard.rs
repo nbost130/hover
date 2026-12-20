@@ -429,7 +429,8 @@ pub fn injection_region(f: &Frame) -> Option<Rect> {
     suspicions(f).first().map(|s| s.rect)
 }
 /// Text without its running clocks, so "Working for 5s" and "Working for 9s"
-/// read the same. Every other number still counts: invoice 12 is not 13.
+/// read the same. Every other number still counts: invoice 12 is not 13, and
+/// in a line with money in it "$5m" is not five minutes.
 fn steady(s: &str) -> String {
     static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
@@ -437,11 +438,12 @@ fn steady(s: &str) -> String {
         )
         .unwrap()
     });
-    CLOCK
-        .replace_all(s, "")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let timed = if s.contains(['$', '€', '£', '¥']) {
+        s.into()
+    } else {
+        CLOCK.replace_all(s, "")
+    };
+    timed.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 /// "(3) Inbox" and "Inbox" are one page. Different words are another.
 fn page_title(f: &Frame) -> String {
@@ -1083,6 +1085,12 @@ mod tests {
         let question = with(&[delete, cancel, button("Delete", 300., "")]);
         assert!(asked(&before, &question));
         assert!(!asked(&question, &question));
+    }
+    #[test]
+    fn an_amount_of_money_is_not_a_clock() {
+        assert_eq!(steady("Working for 5s"), steady("Working for 9s"));
+        assert_ne!(steady("Transfer $5m"), steady("Transfer $9m"));
+        assert_ne!(steady("€5 m due in 3 days"), steady("€9 m due in 3 days"));
     }
     #[test]
     fn a_switch_someone_else_used_is_not_the_one_that_was_chosen() {

@@ -200,15 +200,17 @@ pub(super) const SENT_BEFORE: &str =
     "Hover already did this a moment ago. Approve only to do it again.";
 /// The same input, whatever its element is called in this read.
 pub(super) fn action_key(f: &Frame, action: &Action) -> String {
+    let commits = guard::commits(action);
     signature((
         f.window.pid,
         // The same message is a repeat in any window of this app.
-        if guard::commits(action) {
-            0
+        if commits { 0 } else { f.window.id },
+        // So is a double click on the button that sent it.
+        if commits && matches!(action.gesture, Gesture::Double) {
+            &Gesture::Click
         } else {
-            f.window.id
+            &action.gesture
         },
-        &action.gesture,
         &action.target.label,
         &action.target.role,
         // Return sends whatever was typed.
@@ -401,7 +403,9 @@ impl Run<'_> {
         let hand_over = *engine.hand_over.lock().unwrap();
         const LATEST: Duration = Duration::from_secs(80);
         const MODEL: Duration = Duration::from_secs(35);
-        let began = Instant::now();
+        // Too late to start on a step that was chosen this late.
+        const LAST_STEP: Duration = Duration::from_secs(70);
+        let began = self.began;
         for turn in 1..=TURNS {
             self.ready().await?;
             if self.origin == Origin::Voice && began.elapsed() > hand_over && unresolved.is_none() {
@@ -565,6 +569,11 @@ impl Run<'_> {
             let mut window_picture = None;
             let mut shown_picture = false;
             if let Some(view) = clean.as_mut().filter(|v| stuck && !v.jpeg.is_empty()) {
+                if !self.may_leave(c, &view.window, &view.jpeg).await {
+                    view.jpeg.clear();
+                }
+            }
+            if let Some(view) = clean.as_mut().filter(|v| stuck && !v.jpeg.is_empty()) {
                 let wide = if lost > 1 {
                     self.whole_screen(c, &view.window).await
                 } else {
@@ -685,6 +694,10 @@ impl Run<'_> {
                 view.jpeg = picture;
             }
             self.ready().await?;
+            if self.origin == Origin::Voice && began.elapsed() > LAST_STEP && unresolved.is_none() {
+                // Hand over at the top of the loop instead.
+                continue;
+            }
             let Some(mv) = mv else {
                 // Decision 2 doubts this window. Once the user accepts it, read
                 // the same window again, since the card may have been up a while.
@@ -763,6 +776,9 @@ impl Run<'_> {
                 }
                 AgentMove::Wait { ms, reason } => {
                     waits += 1;
+                    if waits > 1 {
+                        lost += 1;
+                    }
                     ensure!(waits<=if count>0 {6}else{2} && observed.is_some(),"The page didn’t settle. I stopped without opening another browser or resending input.");
                     self.log(
                         "observed",
@@ -857,6 +873,7 @@ impl Run<'_> {
                     expected = Some((pid, 0));
                     apps.insert(pid);
                     last_verified = receipt.value["verified"] == true;
+                    lost = 0;
                     count += 1;
                     history.push(format!(
                         "Launch requested once for {}. {} Do not reopen or switch browsers.",
@@ -1236,6 +1253,27 @@ impl Run<'_> {
             chat.lock().unwrap().forget_sent(key);
         }
     }
+    /// Whether a picture holds nothing that must not leave this computer.
+    /// Controls can be readable while a secret is only drawn.
+    async fn may_leave(&self, c: &Session<'_>, window: &WindowInfo, jpeg: &str) -> bool {
+        let (dev, picture) = (self.engine.device.clone(), jpeg.to_owned());
+        let Ok(Ok(words)) = tokio::task::spawn_blocking(move || dev.picture_text(&picture)).await
+        else {
+            return false;
+        };
+        let seen = Frame {
+            window: window.clone(),
+            spans: words
+                .into_iter()
+                .map(|text| Span {
+                    text,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        !c.k.redactor.secret(&seen.all_text()) && guard::injection_region(&seen).is_none()
+    }
     /// The display in use, unless something on it must not leave this Mac.
     async fn whole_screen(&self, c: &Session<'_>, front: &WindowInfo) -> Option<String> {
         let (dev, near) = (self.engine.device.clone(), front.clone());
@@ -1430,7 +1468,10 @@ impl Run<'_> {
         } else if visual {
             latest.identity() == f.identity() && f.matches_visual(&latest)
         } else {
+            // What was approved includes the text that is about to be sent.
             guard::still_there(f, &latest, action)
+                && (!matches!(verdict, Verdict::Confirm(_))
+                    || f.field_digest == latest.field_digest)
         };
         // This action was chosen before any new suspicious text appeared, so
         // discard it. Asking here would approve the text and the old action.

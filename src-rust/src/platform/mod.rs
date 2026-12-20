@@ -423,6 +423,10 @@ pub trait DesktopDriver: Send + Sync + 'static {
     fn open_url_window(&self, _url: &str, _browser: &str) -> Result<()> {
         anyhow::bail!("Opening a browser window on a specific display is unavailable")
     }
+    /// The text this computer can read in a picture before it is sent.
+    fn picture_text(&self, _jpeg: &str) -> Result<Vec<String>> {
+        Ok(vec![])
+    }
     fn monitor(&self, lock: Arc<Interlock>) -> Result<()>;
     fn dispatch(
         &self,

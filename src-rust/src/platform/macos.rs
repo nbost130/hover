@@ -48,6 +48,7 @@ extern "C" {
         ocr: bool,
         need_jpeg: bool,
     ) -> *mut c_char;
+    fn rd_picture_text(jpeg: *const c_char) -> *mut c_char;
     fn rd_screen(windows: *const u32, count: i32, x: f64, y: f64, w: f64, h: f64) -> *mut c_char;
     fn rd_mouse(kind: i32, x: f64, y: f64, count: i32) -> bool;
     fn rd_key(code: i32, command: bool, value: *const u16, length: i32) -> bool;
@@ -450,9 +451,9 @@ impl DesktopDriver for Native {
             .windows
             .iter()
             .filter(|w| {
-                same_window(w, near)
-                    || !(private_window(w)
-                        || (incognito_shield_enabled() && crate::navigation::is_browser(&w.app)))
+                !private_window(w)
+                    && !crate::guard::browser_private_window(w)
+                    && (same_window(w, near) || !crate::navigation::is_browser(&w.app))
             })
             .map(|w| w.id as u32)
             .collect::<Vec<_>>();
@@ -474,6 +475,12 @@ impl DesktopDriver for Native {
                 .collect(),
             ..Default::default()
         })
+    }
+    fn picture_text(&self, jpeg: &str) -> Result<Vec<String>> {
+        let jpeg = CString::new(jpeg)?;
+        let seen: Pixels = decode(unsafe { rd_picture_text(jpeg.as_ptr()) })
+            .context("The picture could not be read")?;
+        Ok(seen.words.into_iter().map(|word| word.label).collect())
     }
     fn observe_display(&self, display: u32, pixels: bool) -> Result<Frame> {
         self.read_window(pixels, Some(display))

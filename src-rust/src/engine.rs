@@ -303,6 +303,7 @@ struct Run<'a> {
     seq: usize,
     step: usize,
     tick: Option<Instant>,
+    began: Instant,
     display: Option<platform::Display>,
     planning: PlanningContext,
     chat: Option<&'a Mutex<Chat>>,
@@ -1298,16 +1299,19 @@ impl Chat {
         })
     }
     fn remember_sent(&mut self, key: &str, worked: bool) {
-        self.forget_sent(key);
+        self.sent
+            .retain(|(sent, at, _)| at.elapsed() < Self::REPEAT && !(worked && sent == key));
         if self.sent.len() == 32 {
             self.sent.pop_front();
         }
         self.sent
             .push_back((key.to_owned(), Instant::now(), worked));
     }
+    /// The last attempt never went out. An earlier one still counts.
     fn forget_sent(&mut self, key: &str) {
-        self.sent
-            .retain(|(sent, at, _)| sent != key && at.elapsed() < Self::REPEAT);
+        if let Some(last) = self.sent.iter().rposition(|(sent, ..)| sent == key) {
+            self.sent.remove(last);
+        }
     }
     /// The user spoke, so a new attempt is theirs.
     pub(crate) fn heard(&mut self) {
@@ -1805,6 +1809,7 @@ impl Runtime {
             seq: 0,
             step: 0,
             tick: None,
+            began: Instant::now(),
             display: None,
             planning: PlanningContext::default(),
             chat: None,
@@ -2224,6 +2229,7 @@ impl Runtime {
             seq: 0,
             step: 0,
             tick: None,
+            began: Instant::now(),
             display: None,
             planning,
             chat,
@@ -3952,6 +3958,10 @@ mod asset_tests {
         chat.heard();
         assert!(!chat.already_sent("delete", true));
         assert!(chat.already_sent("unclear", true) && chat.already_sent("unclear", false));
+        // An approved repeat that never went out leaves the first one on record.
+        chat.remember_sent("unclear", false);
+        chat.forget_sent("unclear");
+        assert!(chat.already_sent("unclear", false));
         chat.forget_sent("unclear");
         assert!(!chat.already_sent("unclear", true));
     }
