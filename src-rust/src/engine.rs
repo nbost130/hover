@@ -270,6 +270,15 @@ fn review_expiry() -> i64 {
         + REVIEW_TTL as i64 * 1000
 }
 
+/// What a run says when an approval card closes without an answer. `voice.rs`
+/// reads the first words.
+pub(crate) fn approval_timeout(card: &str, why: &str) -> String {
+    format!(
+        "Approval timed out. The card “{}” {why}, so I stopped. Nothing was sent for that step; anything done before it stays done. Ask again to carry on.",
+        short(card, 80)
+    )
+}
+
 pub type Sink = Arc<dyn Fn(&str, Value) + Sync + Send>;
 pub const REVIEW_TTL: u64 = 45;
 struct Pending {
@@ -2921,10 +2930,12 @@ impl Run<'_> {
             answer: tx,
         });
         self.engine.event("review", json!(card));
-        let approved = tokio::time::timeout(Duration::from_secs(REVIEW_TTL), rx)
-            .await
-            .context("Approval timed out")??;
-        ensure!(approved, "Action cancelled");
+        let Ok(answer) = tokio::time::timeout(Duration::from_secs(REVIEW_TTL), rx).await else {
+            let label = self.engine.secrets().redactor.display(&card.label);
+            let why = format!("got no answer in {REVIEW_TTL} seconds");
+            bail!(approval_timeout(&label, &why));
+        };
+        ensure!(answer?, "Action cancelled");
         self.ready().await
     }
     async fn process(

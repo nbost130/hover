@@ -47,6 +47,10 @@ tempfile = "3"
 async-trait = "0.1"
 subtle = "2"
 
+[dev-dependencies]
+# Lets a test move the clock past an approval card's life.
+tokio = {version="1",features=["test-util"]}
+
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 wayland-client = "0.31"

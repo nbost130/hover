@@ -795,6 +795,10 @@ impl Voice {
                         }
                         text.to_owned()
                     }
+                    // An unanswered card is named, with what was not sent.
+                    Err(error) if error.to_string().starts_with("Approval timed out") => {
+                        error.to_string()
+                    }
                     Err(_) => failure.to_owned(),
                 }
             } else {

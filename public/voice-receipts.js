@@ -31,7 +31,7 @@ const accessMessages = {
   screen_recording: 'Check Screen Recording in Desktop setup.',
   browser_source: 'Bring the original browser window to the front and try again.',
   screen_blocked: 'Safety filter refused this window. Permissions are fine.',
-  approval_expired: 'Nobody answered the approval card, so Hover stopped.',
+  approval_expired: 'The approval card timed out. Nothing was sent for that step. Ask again to carry on.',
   approval_declined: 'You cancelled on the approval card.',
   window_changed: 'The window changed, so Hover stopped. Try again.',
   input_unconfirmed: 'Pressed once. Result not confirmed, so Hover stopped.',

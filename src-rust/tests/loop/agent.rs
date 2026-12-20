@@ -1562,6 +1562,27 @@ async fn live_drone_comparison_with_planner() {
 }
 
 #[tokio::test]
+async fn an_unanswered_card_names_what_waited_and_that_nothing_was_sent() {
+    let lab = Scenario::steps(Default::default(), vec![]);
+    let job = lab.start("Open Safari", Origin::Mcp);
+    let card = lab.review().await;
+    // Move the clock past the card's life instead of waiting for it.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(REVIEW_TTL + 1)).await;
+    let said = job.await.unwrap().unwrap_err().to_string();
+    assert!(said.starts_with("Approval timed out."), "{said}");
+    for part in [
+        card.label.as_str(),
+        "Nothing was sent for that step",
+        "Ask again to carry on",
+    ] {
+        assert!(said.contains(part), "{said}");
+    }
+    assert_eq!(lab.launches(), 0);
+    assert!(lab.rt.card().is_none());
+}
+
+#[tokio::test]
 async fn yolo_never_approves_for_connected_clients_or_opens_private_apps() {
     let lab = Scenario::steps(Default::default(), vec![]);
     lab.rt.select_mode(Mode::Yolo, false).unwrap();

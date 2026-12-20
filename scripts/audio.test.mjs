@@ -82,6 +82,11 @@ test('A complete Firecrawl summary can play beyond the live stream buffer limit'
   assert.equal(call.workflowReceipt, null)
 })
 
+test('An unanswered approval card says nothing was sent and how to carry on', () => {
+  const line = voiceLine({ type: 'tool', name: 'run_desktop_task', ok: false, receipt: 'approval_expired' })
+  assert.match(line.text, /timed out\. Nothing was sent for that step\. Ask again to carry on\./)
+})
+
 test('Transcript text, failed calls and previews cannot impersonate a confirmed write', () => {
   const stored = { type: 'tool', name: 'save_memory', ok: true, receipt: 'saved' }
   const text = voiceLine({ ...stored, type: 'text', text: 'Saved to Memory', role: 'tool', tone: 'success' })

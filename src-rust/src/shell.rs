@@ -1477,8 +1477,11 @@ impl Desktop {
                 // The Fish client replaces every failure with one vague line.
                 // Hand it the reason instead, so the agent can say what
                 // happened. Secrets and addresses are masked first.
-                if rt.preferences().voice == Speech::Fish {
-                    if let Err(error) = &result {
+                if let Err(error) = &result {
+                    // Duplex hides reasons too, so give it this one.
+                    if rt.preferences().voice == Speech::Fish
+                        || error.to_string().starts_with("Approval timed out")
+                    {
                         let why = crate::voice::spoken_error(name, error, &rt.secrets().redactor);
                         return Ok(json!({"error":why}));
                     }

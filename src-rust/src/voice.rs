@@ -121,7 +121,7 @@ pub(crate) fn access_error(
     } else if message.starts_with("Approval timed out") {
         Some((
             "approval_expired",
-            "Hover showed an approval card, but nobody answered it within 45 seconds, so it stopped. Permissions are fine. Ask the user to try again and answer the card.",
+            "Hover showed an approval card, but nobody answered it in time, so it stopped. Permissions are fine. Tell the user what was waiting, that nothing was sent for that step, and that asking again carries on.",
         ))
     } else if matches!(
         message.as_str(),
@@ -184,11 +184,30 @@ pub(crate) fn spoken_error(
     redactor: &crate::guard::Redactor,
 ) -> String {
     match access_error(name, error) {
+        // The engine's words name the card that was waiting. Pass them on too.
+        Some(("approval_expired", why)) => {
+            format!("{why} {}", spoken_reason(&error.to_string(), redactor))
+        }
         Some((_, why)) => why.into(),
         None => format!(
             "It stopped for this reason: {} Tell the user that reason in plain words.",
             spoken_reason(&error.to_string(), redactor)
         ),
+    }
+}
+
+/// A card that appears late in a call, or a second one, is still waiting when
+/// the call's own limit ends it. Say that, not only that the tool timed out.
+fn out_of_time(
+    card: Option<crate::model::Review>,
+    redactor: &crate::guard::Redactor,
+) -> anyhow::Error {
+    match card {
+        Some(card) => anyhow::anyhow!(crate::engine::approval_timeout(
+            &redactor.display(&card.label),
+            "was still waiting when this voice call’s time limit ran out",
+        )),
+        None => anyhow::anyhow!("Voice tool timed out"),
     }
 }
 
@@ -750,12 +769,23 @@ impl Voice {
             }
         };
         // Fish has a 90-second client tool deadline. Revoke pending input first.
-        let result = tokio::select! {biased;
-            _=permit.cancel.cancelled()=>{
-                rt.event("voice",json!({"id":id,"type":"tool_cancelled","callId":permit.call_id,"name":name}));
-                bail!("Voice tool cancelled")
-            },
-            response=timeout(Duration::from_secs(85),rt.interruptible(task))=>response.context("Voice tool timed out").and_then(|v|v)
+        // The block drops the work, and so its card, before anything follows.
+        let result = {
+            let work = rt.interruptible(task);
+            tokio::pin!(work);
+            tokio::select! {biased;
+                _=permit.cancel.cancelled()=>{
+                    rt.event("voice",json!({"id":id,"type":"tool_cancelled","callId":permit.call_id,"name":name}));
+                    bail!("Voice tool cancelled")
+                },
+                response=timeout(Duration::from_secs(85),&mut work)=>response.unwrap_or_else(|_| {
+                    // Only a desktop tool can own the card that is up.
+                    let card = matches!(name, "run_desktop_task" | "inspect_screen")
+                        .then(|| rt.card())
+                        .flatten();
+                    Err(out_of_time(card, &rt.secrets().redactor))
+                })
+            }
         };
         if desktop {
             permit.chat.lock().unwrap().settled(&result);
@@ -1125,6 +1155,25 @@ mod tests {
             "{link}"
         );
         assert!(say("Focus changed. Stopped.").contains("window changed"));
+    }
+    #[test]
+    fn a_card_cut_off_by_the_call_limit_is_reported_as_unanswered() {
+        let redactor = crate::guard::Redactor::new(vec![]);
+        let card: crate::model::Review = serde_json::from_value(serde_json::json!({
+            "nonce":"n","req_id":"r","label":"Click Send","context":"Mail","reason":"External",
+            "details":"","probability":0.9,"rect":{"x":0.0,"y":0.0,"w":1.0,"h":1.0},"expires":0
+        }))
+        .unwrap();
+        let error = out_of_time(Some(card), &redactor);
+        assert_eq!(
+            receipt("run_desktop_task", &Err(out_of_time(None, &redactor))),
+            "stopped"
+        );
+        let said = spoken_error("run_desktop_task", &error, &redactor);
+        for part in ["“Click Send”", "Nothing was sent", "Ask again to carry on"] {
+            assert!(said.contains(part), "{said}");
+        }
+        assert_eq!(receipt("run_desktop_task", &Err(error)), "approval_expired");
     }
     #[test]
     fn voice_forwards_only_known_access_failures() {
