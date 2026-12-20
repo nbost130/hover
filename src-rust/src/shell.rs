@@ -178,6 +178,8 @@ struct Desktop {
     link: tokio::sync::Mutex<Option<bridge::Server>>,
     receipts: Mutex<HashMap<String, (String, oneshot::Sender<bool>)>>,
     shortcut: Mutex<String>,
+    /// Why `shortcut` is not the one asked for. The widget says it at start.
+    shortcut_notice: Option<String>,
     setup: tokio::sync::Mutex<()>,
     fish_voice_change: tokio::sync::Mutex<()>,
 }
@@ -1021,6 +1023,7 @@ impl Desktop {
                 }
                 let mut v = rt.snapshot();
                 v["shortcut"] = json!(*self.shortcut.lock().unwrap());
+                v["shortcut_notice"] = json!(self.shortcut_notice);
                 v["widget_width"] = json!(place(app).width.unwrap_or(BAR.0 as u64).clamp(316, 640));
                 v["native_glass"] = json!(cfg!(target_os = "macos"));
                 v["wayland"] = json!(wayland());
@@ -1850,6 +1853,7 @@ fn startup(app: &AppHandle) -> Result<()> {
     let chosen = std::env::var("HOVER_SHORTCUT")
         .ok()
         .filter(|v| !v.trim().is_empty() && v.len() <= 40);
+    let mut shortcut_notice = None;
     if !wayland() {
         for key in chosen
             .iter()
@@ -1869,6 +1873,11 @@ fn startup(app: &AppHandle) -> Result<()> {
                 break;
             }
         }
+        shortcut_notice = crate::controls::shortcut_notice(
+            chosen.as_deref().unwrap_or(defaults[0]),
+            Some(hotkey.as_str()).filter(|key| !key.is_empty()),
+            cfg!(target_os = "macos"),
+        );
     }
     app.manage(Desktop {
         place: Mutex::new(WidgetPlace::load()),
@@ -1878,6 +1887,7 @@ fn startup(app: &AppHandle) -> Result<()> {
         link: Default::default(),
         receipts: Default::default(),
         shortcut: Mutex::new(hotkey),
+        shortcut_notice,
         setup: Default::default(),
         fish_voice_change: Default::default(),
         voice_workspace_widget: Default::default(),
