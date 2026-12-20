@@ -2785,6 +2785,28 @@ impl Run<'_> {
         );
         self.clear_screen(after).await
     }
+    /// The front browser window and its tab count, where this system can read them.
+    async fn front_tabs(&self, window: &WindowInfo) -> Option<(u64, usize)> {
+        let dev = self.engine.device.clone();
+        let page = tokio::task::spawn_blocking(move || dev.browser_page(false))
+            .await
+            .ok()?
+            .ok()??;
+        (page.window.pid == window.pid && page.tabs > 0).then_some((page.window.id, page.tabs))
+    }
+    /// Whether that same window came to hold exactly one more tab.
+    async fn tab_added(&self, window: &WindowInfo, before: Option<(u64, usize)>) -> bool {
+        let Some((id, tabs)) = before else {
+            return false;
+        };
+        for wait in [0, 60, 100, 180, 310, 350, 500] {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            if self.front_tabs(window).await == Some((id, tabs + 1)) {
+                return true;
+            }
+        }
+        false
+    }
     /// Copy this task's approvals onto a screen that was just read.
     fn known(&self, f: &mut Frame) {
         let redacted = f.cleared.redacted;
@@ -3081,6 +3103,11 @@ impl Run<'_> {
                         {
                             self.via = "Direct · Shortcut".into();
                             self.step = 1;
+                            let new_tab = matches!(&action.gesture, Gesture::Shortcut { key } if key == "new_tab");
+                            let tabs = match new_tab {
+                                true => self.front_tabs(&frame.window).await,
+                                false => None,
+                            };
                             let dev = engine.device.clone();
                             let win = frame.window.clone();
                             let lock = engine.lock.clone();
@@ -3090,6 +3117,15 @@ impl Run<'_> {
                                 dev.dispatch(&win, &action, &lock, t)
                             })
                             .await??;
+                            if new_tab && !self.tab_added(&frame.window, tabs).await {
+                                let msg = format!(
+                                    "Asked {} for a new tab. I couldn’t confirm that it opened.",
+                                    frame.window.app
+                                );
+                                self.log("unverified", &msg, "Direct procedure", None, None, None)?;
+                                // `steps` without `verified` reads as unconfirmed.
+                                return Ok(json!({"answer":msg,"message":msg,"steps":1}));
+                            }
                             let msg = format!("{done} in {}.", frame.window.app);
                             self.log("verified", &msg, "Direct procedure", None, None, None)?;
                             return Ok(json!({"answer":msg,"message":msg}));

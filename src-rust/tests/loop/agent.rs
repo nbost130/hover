@@ -37,6 +37,8 @@ struct Device {
     chat: Option<bool>,
     /// Models a click that opens another window of the same app.
     opens_window: bool,
+    /// Models a browser in front. `true` shows the tab the shortcut asked for.
+    new_tab: Option<bool>,
     /// Models two recordings. Selecting one shows Delete, which removes it.
     recordings: bool,
     /// Models one Delete button for whatever is selected. `true` asks first.
@@ -126,6 +128,9 @@ impl DesktopDriver for Device {
             self.window.moved.store(true, SeqCst);
         }
         let mut f = self.window.observe(pixels)?;
+        if self.new_tab.is_some() {
+            f.window.app = "Google Chrome".into();
+        }
         if self.live {
             f.spans.push(Span {
                 text: format!("Updated {read} seconds ago"),
@@ -337,6 +342,19 @@ impl DesktopDriver for Device {
         Ok(())
     }
     fn browser_page(&self, read_links: bool) -> Result<Option<BrowserPage>> {
+        if let Some(appears) = self.new_tab {
+            let added = appears && self.window.writes.load(SeqCst) > 0;
+            return Ok(Some(BrowserPage {
+                window: WindowInfo {
+                    id: 6,
+                    pid: 17,
+                    app: "Google Chrome".into(),
+                    ..Default::default()
+                },
+                tabs: 1 + usize::from(added),
+                ..Default::default()
+            }));
+        }
         let Some((source, links)) = self.browser_fixture.as_ref() else {
             return Ok(None);
         };
@@ -443,6 +461,13 @@ impl DesktopDriver for Device {
     }
     fn launch_info(&self, expected: Option<u32>) -> Result<LaunchInfo> {
         let launches = self.destinations.lock().unwrap();
+        if self.new_tab.is_some() {
+            return Ok(LaunchInfo {
+                app: "Google Chrome".into(),
+                pid: 17,
+                ..Default::default()
+            });
+        }
         if self.grok && launches.is_empty() {
             return Ok(LaunchInfo::default());
         }
@@ -1580,6 +1605,32 @@ async fn an_unanswered_card_names_what_waited_and_that_nothing_was_sent() {
     }
     assert_eq!(lab.launches(), 0);
     assert!(lab.rt.card().is_none());
+}
+
+#[tokio::test]
+async fn a_new_tab_is_only_claimed_when_the_browser_shows_it() {
+    for appears in [true, false] {
+        let lab = Scenario::new(
+            Device {
+                new_tab: Some(appears),
+                ..Default::default()
+            },
+            vec![],
+            screen(),
+        );
+        *lab.rt.mode.lock().unwrap() = Mode::Drive;
+        let said = lab.run("open a new tab").await.unwrap();
+        let said = said["message"].as_str().unwrap();
+        assert_eq!(lab.clicks(), 1, "the shortcut is sent once: {said}");
+        if appears {
+            assert_eq!(said, "Opened a new tab in Google Chrome.");
+        } else {
+            assert_eq!(
+                said,
+                "Asked Google Chrome for a new tab. I couldn’t confirm that it opened."
+            );
+        }
+    }
 }
 
 #[tokio::test]
