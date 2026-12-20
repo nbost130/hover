@@ -4,6 +4,10 @@ All notable changes to Hover are documented here.
 
 ## [Unreleased] - release hardening, 2026-12-19
 
+### Windows that keep changing
+- Hover can now act in chats, feeds and pages with running timers. Without an approval card, it compares the target, its row or conversation and the page, not the whole window, and looks again if the target moved before anything was sent.
+- Approved actions still require an unchanged window. After an unconfirmed send, Hover sends nothing else to that window.
+
 ### Appearance
 - In Connections > Integrations, choose Light, Dark or Match system. Match system follows the OS by default.
 - Linux users can opt into the Omarchy theme in Appearance. Hover bounds palette and name reads, checks contrast and uses built-in colours for approval windows and low-contrast palettes.

@@ -32,6 +32,13 @@ struct Device {
     no_tab_adapter: bool,
     /// Models a page that updates by itself: every read has different text.
     live: bool,
+    /// Models a conversation that keeps updating. A sent message shows up in
+    /// it, or nothing tells whether it was sent.
+    chat: Option<bool>,
+    /// Models the control sliding to a new place from this read onward.
+    slides_from: Option<usize>,
+    /// The sent message shows up beside the conversation, not in it.
+    aside: bool,
     /// Models another window taking the front from this read onward.
     replaced_from: Option<usize>,
     /// Safari's title stays the same when its private toolbar appears.
@@ -72,6 +79,9 @@ impl DesktopDriver for Device {
     }
     fn observe(&self, pixels: bool) -> Result<Frame> {
         let read = self.observations.fetch_add(1, SeqCst) + 1;
+        if self.slides_from.is_some_and(|from| read >= from) {
+            self.window.moved.store(true, SeqCst);
+        }
         let mut f = self.window.observe(pixels)?;
         if self.live {
             f.spans.push(Span {
@@ -137,6 +147,59 @@ impl DesktopDriver for Device {
         }
         if self.transient_blank && self.window.post_reads.load(SeqCst) == 1 {
             f.targets.clear();
+        }
+        if let Some(echo) = self.chat {
+            let at = |y| Rect {
+                x: 100.,
+                y,
+                w: 400.,
+                h: 30.,
+            };
+            f.targets = vec![
+                Target {
+                    label: "Message".into(),
+                    role: "AXTextArea".into(),
+                    rect: at(600.),
+                    editable: true,
+                    ..Default::default()
+                },
+                Target {
+                    label: "Send".into(),
+                    role: "AXButton".into(),
+                    rect: at(640.),
+                    ..Default::default()
+                },
+                Target {
+                    label: "Emoji".into(),
+                    role: "AXButton".into(),
+                    rect: at(680.),
+                    ..Default::default()
+                },
+            ];
+            let mut lines = vec!["Dana".into(), "Lunch on Friday?".into()];
+            if echo && self.window.writes.load(SeqCst) > 0 {
+                lines.push("Friday at noon works".into());
+            }
+            lines.push(format!("typing {read}"));
+            f.spans = lines
+                .into_iter()
+                .enumerate()
+                .map(|(i, text)| Span {
+                    text,
+                    rect: at(60. + 40. * i as f64),
+                })
+                .collect();
+            if self.aside && self.window.writes.load(SeqCst) > 0 {
+                f.spans.push(Span {
+                    text: "Friday at noon works".into(),
+                    rect: Rect {
+                        x: 700.,
+                        y: 60.,
+                        w: 200.,
+                        h: 30.,
+                    },
+                });
+            }
         }
         if self.wrong_window {
             f.window.pid = 22;
@@ -1551,6 +1614,144 @@ async fn approved_launch_survives_a_live_source_window_but_not_a_different_one()
     assert!(e.contains("The source window changed"), "{e}");
     assert!(lab.rt.card().is_none());
     assert_eq!(lab.launches(), 0);
+}
+
+#[tokio::test]
+async fn a_window_that_never_stops_changing_can_still_be_used() {
+    // The control disappears after the click, so the click is verified even
+    // though no two reads of this window are ever the same.
+    let lab = Scenario::new(
+        Device {
+            live: true,
+            ..Default::default()
+        },
+        vec![click("Refresh Metrics"), done()],
+        screen(),
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let v = lab.run(GOAL).await.unwrap();
+    assert_eq!((lab.clicks(), &v["verified"]), (1, &Value::Bool(true)));
+    // The control stays, so the result is unknown. Say so, and never resend.
+    let lab = Scenario::new(
+        Device {
+            live: true,
+            window: TestWindow {
+                stale: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        vec![click("Refresh Metrics"), click("Refresh Metrics")],
+        screen(),
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    // Only the clock moved, so this counts as no visible change.
+    let e = lab.run(GOAL).await.unwrap_err().to_string();
+    assert!(e.contains("couldn’t confirm a change"), "{e}");
+    assert_eq!(lab.clicks(), 1);
+}
+
+#[tokio::test]
+async fn a_control_that_slides_away_is_chosen_again_before_anything_is_sent() {
+    let lab = Scenario::new(
+        Device {
+            slides_from: Some(2),
+            ..Default::default()
+        },
+        vec![click("Refresh Metrics"), click("Refresh Metrics"), done()],
+        screen(),
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let v = lab.run(GOAL).await.unwrap();
+    assert_eq!((lab.clicks(), &v["verified"]), (1, &Value::Bool(true)));
+    assert_eq!(lab.screens().len(), 3);
+}
+
+#[tokio::test]
+async fn an_unconfirmed_message_is_never_sent_again_another_way() {
+    let write = |submit| AgentMove::Type {
+        goal: "Reply to Dana".into(),
+        target: Some("el_001".into()),
+        text: "Friday at noon works".into(),
+        submit,
+        reason: String::new(),
+    };
+    let goal = "Reply to Dana in this window";
+    // The message appears in the conversation, so it is confirmed.
+    let lab = Scenario::new(
+        Device {
+            chat: Some(true),
+            ..Default::default()
+        },
+        vec![write(true), done()],
+        screen(),
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let v = lab.run(goal).await.unwrap();
+    assert_eq!((lab.clicks(), &v["verified"]), (1, &Value::Bool(true)));
+    // Nothing shows whether it went. Typing it again, or pressing Send, could
+    // send it twice.
+    let send = AgentMove::Click {
+        goal: "Click Send".into(),
+        target: Some("el_002".into()),
+        double: false,
+        reason: String::new(),
+    };
+    let emoji = AgentMove::Click {
+        goal: "Click Emoji".into(),
+        target: Some("el_003".into()),
+        double: false,
+        reason: String::new(),
+    };
+    // Any other input could add to a message that may have gone, and the
+    // same words in a sidebar are not proof that it went.
+    for (next, aside) in [
+        (write(false), false),
+        (send, false),
+        (emoji.clone(), false),
+        (emoji, true),
+    ] {
+        let lab = Scenario::new(
+            Device {
+                chat: Some(false),
+                aside,
+                ..Default::default()
+            },
+            vec![write(true), next],
+            screen(),
+        );
+        lab.rt.select_mode(Mode::Yolo, false).unwrap();
+        let e = lab.run(goal).await.unwrap_err().to_string();
+        assert!(e.contains("couldn’t confirm it went through"), "{e}");
+        assert_eq!(lab.clicks(), 1);
+    }
+}
+
+#[tokio::test]
+async fn an_approval_is_not_carried_to_a_window_that_changed() {
+    let lab = Scenario::new(
+        Device {
+            chat: Some(true),
+            ..Default::default()
+        },
+        vec![
+            AgentMove::Type {
+                goal: "Reply to Dana".into(),
+                target: Some("el_001".into()),
+                text: "Friday at noon works".into(),
+                submit: true,
+                reason: String::new(),
+            },
+            done(),
+        ],
+        screen(),
+    );
+    let job = lab.start("Reply to Dana in this window", Origin::Local);
+    let card = lab.review().await;
+    lab.rt.respond(&card.nonce, true).unwrap();
+    let e = job.await.unwrap().unwrap_err().to_string();
+    assert!(e.contains("I discarded the action"), "{e}");
+    assert_eq!((lab.clicks(), lab.screens().len()), (0, 1));
 }
 
 #[tokio::test]

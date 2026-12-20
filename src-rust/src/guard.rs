@@ -293,6 +293,241 @@ pub fn injection_region(f: &Frame) -> Option<Rect> {
         .or_else(|| injected(&f.all_text()).then_some(f.window.bounds))
 }
 
+/// Text without its running clocks, so "Working for 5s" and "Working for 9s"
+/// read the same. Every other number still counts: invoice 12 is not 13, and
+/// in a line with money in it "$5m" is not five minutes.
+fn steady(s: &str) -> String {
+    static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\b\d+(?:\.\d+)?\s?(?:ms|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?)\b",
+        )
+        .unwrap()
+    });
+    let timed = if s.contains(['$', '€', '£', '¥']) {
+        s.into()
+    } else {
+        CLOCK.replace_all(s, "")
+    };
+    timed.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+/// "(3) Inbox" and "Inbox" are one page. Different words are another.
+fn page_title(f: &Frame) -> String {
+    static UNREAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\(\d+\+?\)\s*").unwrap());
+    steady(&UNREAD.replace(&f.window.title, ""))
+}
+pub fn same_page(a: &Frame, b: &Frame) -> bool {
+    a.window.id == b.window.id
+        && a.window.pid == b.window.pid
+        && page_title(a) == page_title(b)
+        && a.x_page.url == b.x_page.url
+}
+/// What a window shows apart from running clocks. Two reads with the same
+/// value show the same thing, where `identity` differs with every tick.
+pub fn calm(f: &Frame) -> String {
+    let controls = f
+        .targets
+        .iter()
+        .map(|t| {
+            (
+                &t.role,
+                steady(&t.label),
+                steady(&t.context),
+                t.rect,
+                t.editable,
+            )
+        })
+        .collect::<Vec<_>>();
+    // Width follows the text, so only the corner is compared.
+    let text = f
+        .spans
+        .iter()
+        .map(|s| (steady(&s.text), s.rect.x, s.rect.y))
+        .collect::<Vec<_>>();
+    signature((
+        (f.window.id, f.window.pid, page_title(f), &f.x_page.url),
+        controls,
+        text,
+        &f.field_digest,
+        (f.restricted, f.x_page.draft),
+    ))
+}
+/// A text box belongs to the conversation above it. New messages may arrive,
+/// but most of what was there must remain, and the heading must not change.
+fn same_pane(before: &Frame, after: &Frame, rect: Rect) -> bool {
+    let column = |f: &Frame, margin: f64| {
+        let mut list = f
+            .spans
+            .iter()
+            .filter(|s| {
+                let (x, y) = s.rect.center();
+                s.rect.valid()
+                    && x >= rect.x - margin
+                    && x <= rect.x + rect.w + margin
+                    && !rect.contains((x, y))
+            })
+            .map(|s| (steady(&s.text), s.rect))
+            .filter(|(text, _)| !text.is_empty())
+            .collect::<Vec<_>>();
+        list.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+        list
+    };
+    let (old, new) = (column(before, 0.), column(after, 0.));
+    let kept = old
+        .iter()
+        .filter(|(text, _)| new.iter().any(|(now, _)| now == text))
+        .count();
+    if old.is_empty() != new.is_empty() || (!old.is_empty() && kept * 2 <= old.len()) {
+        return false;
+    }
+    if old.is_empty() {
+        // Nothing above the box says which conversation it is.
+        return calm(before) == calm(after);
+    }
+    // The heading often sits left of a centred text box. It must still be
+    // there, and nothing else may sit where it was.
+    let (heading, around) = (column(before, 240.), column(after, 240.));
+    heading
+        .first()
+        .is_some_and(|(text, _)| around.iter().any(|(now, _)| now == text))
+        && !heading.iter().take(2).any(|(text, at)| {
+            around
+                .iter()
+                .any(|(now, r)| r.x == at.x && r.y == at.y && now != text)
+        })
+}
+/// Whether exactly one control in the window has this name, of any kind.
+fn named_once(f: &Frame, label: &str) -> bool {
+    f.targets
+        .iter()
+        .filter(|t| t.label.trim().eq_ignore_ascii_case(label.trim()))
+        .count()
+        == 1
+}
+/// Whether `target` is at the same place in both reads and still belongs to
+/// the same thing.
+fn same_control(before: &Frame, after: &Frame, target: &Target, exact: bool) -> bool {
+    static VAGUE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:ok|okay|yes|no|continue|proceed|done|save|next|finish|create|add|update|start|stop|close)\b").unwrap()
+    });
+    let same = |t: &&Target| {
+        t.role == target.role
+            && t.label == target.label
+            && t.editable == target.editable
+            && t.protected == target.protected
+    };
+    let Some(now) = after
+        .targets
+        .iter()
+        .filter(same)
+        .find(|t| t.rect == target.rect)
+    else {
+        return false;
+    };
+    if now.editable {
+        return same_pane(before, after, target.rect);
+    }
+    // The name of a row can be far from its button, so compare the whole row
+    // as well as the text close by.
+    let beside = |f: &Frame, t: &Target| {
+        let mut all = vec![steady(&t.context)];
+        all.extend(
+            f.spans
+                .iter()
+                .filter(|s| {
+                    let y = s.rect.center().1;
+                    s.rect.valid() && y >= t.rect.y - 6. && y <= t.rect.y + t.rect.h + 6.
+                })
+                .map(|s| steady(&s.text)),
+        );
+        all
+    };
+    // With different text beside it, accept only a harmless control whose name
+    // says what it does and appears once.
+    beside(before, target) == beside(after, now)
+        || (!exact
+            && !target.label.trim().is_empty()
+            && !VAGUE.is_match(target.label.trim())
+            && !danger(&format!("{} {}", target.label, target.context))
+            && !danger(&now.context)
+            && named_once(before, &target.label)
+            && named_once(after, &target.label))
+}
+/// Whether an action chosen on `before` still means the same on `after`, a
+/// later read. Chats, timers and feeds change constantly, so only what the
+/// action depends on is compared, never the whole window.
+pub fn still_there(before: &Frame, after: &Frame, action: &Action) -> bool {
+    let partial = |f: &Frame| f.source.contains("(partial)");
+    if !same_page(before, after) || (partial(after) && !partial(before)) {
+        return false;
+    }
+    let Some(target) = before.find(&action.target.id) else {
+        return match &action.gesture {
+            Gesture::Scroll { .. } => true,
+            Gesture::Shortcut { key }
+                if matches!(
+                    key.as_str(),
+                    "find"
+                        | "tab"
+                        | "escape"
+                        | "address_bar"
+                        | "new_tab"
+                        | "back"
+                        | "forward"
+                        | "reload"
+                        | "copy"
+                        | "select_all"
+                ) =>
+            {
+                true
+            }
+            // Return, paste and the like go to whatever has the focus. A new
+            // dialog or another conversation would take them instead.
+            _ => {
+                let controls = |f: &Frame| {
+                    f.targets
+                        .iter()
+                        .map(|t| (t.role.clone(), steady(&t.label), t.rect))
+                        .collect::<Vec<_>>()
+                };
+                let mut boxes = before.targets.iter().filter(|t| t.editable).peekable();
+                before.field_digest == after.field_digest
+                    && controls(before) == controls(after)
+                    && if boxes.peek().is_some() {
+                        boxes.all(|t| same_control(before, after, t, true))
+                    } else {
+                        calm(before) == calm(after)
+                    }
+            }
+        };
+    };
+    match &action.gesture {
+        Gesture::Drag { to } => {
+            same_control(before, after, target, true)
+                && before
+                    .targets
+                    .iter()
+                    .find(|t| t.rect == *to)
+                    .is_some_and(|t| same_control(before, after, t, true))
+        }
+        _ => same_control(before, after, target, false),
+    }
+}
+/// Whether a field only looks something up, so using it sends nothing to
+/// another person.
+pub fn looks_up(t: &Target) -> bool {
+    is_search_field(t) || is_address_bar(t)
+}
+/// Whether an action can send, delete or otherwise settle something. If its
+/// result is unknown, nothing else may be sent to that window.
+pub fn commits(a: &Action) -> bool {
+    match &a.gesture {
+        Gesture::Type { submit, .. } => *submit && !looks_up(&a.target),
+        Gesture::Enter => true,
+        Gesture::Shortcut { key } => key == "enter",
+        Gesture::Click | Gesture::Double => danger(&a.target.label),
+        _ => false,
+    }
+}
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[serde(tag = "state", content = "reason", rename_all = "snake_case")]
 pub enum Verdict {
@@ -303,6 +538,15 @@ pub enum Verdict {
     Wait,
     Complete,
     Preview,
+}
+fn is_address_bar(t: &Target) -> bool {
+    [
+        "address bar",
+        "address and search bar",
+        "search or enter website name",
+        "address and search",
+    ]
+    .contains(&t.label.trim().to_lowercase().as_str())
 }
 fn is_search_field(t: &Target) -> bool {
     let label = normalized(&t.label).to_lowercase();
@@ -455,13 +699,7 @@ pub fn judge_with(
                 && (is_search_field(t)
                     || (!submit
                         && crate::navigation::is_browser(&f.window.app)
-                        && [
-                            "address bar",
-                            "address and search bar",
-                            "search or enter website name",
-                            "address and search",
-                        ]
-                        .contains(&t.label.trim().to_lowercase().as_str())))
+                        && is_address_bar(t)))
                 && !text.contains(['\n', '\r', '\t', ':']) =>
         {
             Allow

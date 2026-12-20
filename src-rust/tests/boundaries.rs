@@ -1735,3 +1735,219 @@ fn client_yolo_opt_in_gives_a_client_safety_mode_review_and_nothing_more() {
         );
     }
 }
+fn text(s: &str) -> Span {
+    Span {
+        text: s.into(),
+        rect: Rect {
+            x: 10.,
+            y: 10.,
+            w: 80.,
+            h: 12.,
+        },
+    }
+}
+#[test]
+fn a_changing_window_keeps_a_control_only_while_it_is_the_same_one() {
+    use reflexdesk::guard::still_there;
+    let act = |f: &Frame, gesture: Gesture| Action {
+        target: f.targets[0].clone(),
+        gesture,
+    };
+    let with = |label: &str, context: &str| {
+        let mut f = frame(label);
+        f.targets[0].context = context.into();
+        f
+    };
+    let holds = |a: &Frame, b: &Frame| still_there(a, b, &act(a, Gesture::Click));
+    let before = with("Refresh", "Updated 3s ago by Ann");
+    // Text elsewhere and beside a harmless, unique control may change.
+    let mut after = with("Refresh", "Updated 9s ago by Lee");
+    after.spans.push(text("a new message"));
+    after.window.title = format!("(3) {}", after.window.title);
+    assert!(holds(&before, &after));
+    // Another window, page, name, place or kind of control is not the same.
+    for change in [
+        |f: &mut Frame| f.window.id += 1,
+        |f: &mut Frame| f.window.title = "Another page".into(),
+        |f: &mut Frame| f.x_page.url = "https://x.com/i/grok".into(),
+        |f: &mut Frame| f.targets[0].label = "Reload".into(),
+        |f: &mut Frame| f.targets[0].rect.y += 20.,
+        |f: &mut Frame| f.targets[0].protected = true,
+        |f: &mut Frame| {
+            let mut twin = f.targets[0].clone();
+            twin.rect.y += 60.;
+            f.targets.push(twin)
+        },
+    ] {
+        let mut other = after.clone();
+        change(&mut other);
+        assert!(!holds(&before, &other));
+    }
+    // A list that shifted: the same "Delete" now belongs to another row.
+    assert!(!holds(
+        &with("Delete", "Draft A"),
+        &with("Delete", "Draft B")
+    ));
+    assert!(holds(
+        &with("Delete", "Draft A"),
+        &with("Delete", "Draft A")
+    ));
+    assert!(!holds(
+        &with("Open", "Draft"),
+        &with("Open", "Delete account")
+    ));
+    // A harmless name counts only if nothing else in the window has it.
+    assert!(holds(&with("Open", "Draft"), &with("Open", "Report")));
+    let twin = |context: &str| {
+        let mut f = with("Open", context);
+        let mut link = f.targets[0].clone();
+        link.role = "link".into();
+        link.label = " open ".into();
+        link.rect.y += 200.;
+        f.targets.push(link);
+        f
+    };
+    assert!(!holds(&twin("Draft"), &twin("Report")));
+    // A vague button may belong to another dialog, and a row's name can be far
+    // from its button.
+    assert!(!holds(
+        &with("Continue", "Plan A"),
+        &with("Continue", "Plan B")
+    ));
+    let row = |name: &str| {
+        let mut f = with("Delete", "Invoices");
+        let at = f.targets[0].rect;
+        f.spans.push(Span {
+            text: name.into(),
+            rect: Rect {
+                x: at.x + 900.,
+                y: at.y,
+                w: 80.,
+                h: at.h,
+            },
+        });
+        f
+    };
+    assert!(holds(&row("Invoice 12"), &row("Invoice 12")));
+    assert!(!holds(&row("Invoice 12"), &row("Invoice 13")));
+    // Money is never read as a clock.
+    assert!(!holds(
+        &with("Send", "Transfer $5m"),
+        &with("Send", "Transfer $9m")
+    ));
+    // A clock beside a risky button is not a change. A partial read is.
+    let send = with("Send", "Dana · 5s ago");
+    let mut later = with("Send", "Dana · 48s ago");
+    assert!(holds(&send, &later));
+    later.source.push_str(" (partial)");
+    assert!(!holds(&send, &later));
+}
+#[test]
+fn a_text_box_and_the_return_key_stay_with_their_conversation() {
+    use reflexdesk::guard::still_there;
+    let chat = |lines: &[&str]| {
+        let mut f = frame("Message");
+        f.targets.truncate(1);
+        f.targets[0].editable = true;
+        f.targets[0].rect = Rect {
+            x: 300.,
+            y: 600.,
+            w: 400.,
+            h: 40.,
+        };
+        f.spans = lines
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Span {
+                text: (*text).into(),
+                rect: Rect {
+                    x: 310.,
+                    y: 80. + 30. * i as f64,
+                    w: 200.,
+                    h: 20.,
+                },
+            })
+            .collect();
+        f
+    };
+    let typing = |a: &Frame, b: &Frame| {
+        let action = Action {
+            target: a.targets[0].clone(),
+            gesture: Gesture::Type {
+                text: "hello".into(),
+                submit: true,
+            },
+        };
+        still_there(a, b, &action)
+    };
+    let enter = |a: &Frame, b: &Frame| {
+        let action = Action {
+            target: Target {
+                id: "press_enter".into(),
+                ..Default::default()
+            },
+            gesture: Gesture::Enter,
+        };
+        still_there(a, b, &action)
+    };
+    let dana = chat(&["Dana", "Lunch on Friday?", "Sure", "Working for 5s"]);
+    let more = chat(&[
+        "Dana",
+        "Lunch on Friday?",
+        "Sure",
+        "Working for 9s",
+        "Noon then",
+    ]);
+    let lee = chat(&["Lee", "Quarterly numbers", "Sent them", "Working for 9s"]);
+    // Same messages, different person.
+    let twin = chat(&["Lee", "Lunch on Friday?", "Sure", "Working for 5s"]);
+    for check in [&typing as &dyn Fn(&Frame, &Frame) -> bool, &enter] {
+        assert!(check(&dana, &more));
+        assert!(!check(&dana, &lee));
+        assert!(!check(&dana, &twin));
+    }
+    // Another conversation whose heading sits elsewhere is not this one.
+    let mut moved = dana.clone();
+    moved.spans[0].text = "Lee".into();
+    moved.spans[0].rect.y -= 30.;
+    assert!(!typing(&dana, &moved));
+    // With nothing above the box, the rest of the window has to stay.
+    let empty = chat(&[]);
+    let mut elsewhere = chat(&[]);
+    elsewhere.spans.push(text("Lee"));
+    assert!(typing(&empty, &chat(&[])));
+    assert!(!typing(&empty, &elsewhere));
+    // Return goes to the focus, so a draft that changed or a new dialog stops it.
+    let mut draft = more;
+    draft.field_digest = "other".into();
+    assert!(!enter(&dana, &draft));
+    let mut dialog = chat(&["Dana", "Lunch on Friday?", "Sure"]);
+    dialog.targets.push(Target {
+        label: "Delete".into(),
+        ..Default::default()
+    });
+    assert!(!enter(&dana, &dialog));
+}
+#[test]
+fn a_drag_stops_when_its_destination_moved() {
+    use reflexdesk::guard::still_there;
+    let mut before = frame("Report");
+    before.targets.truncate(1);
+    let mut folder = before.targets[0].clone();
+    folder.id = "folder".into();
+    folder.label = "Taxes".into();
+    folder.rect.y += 200.;
+    before.targets.push(folder.clone());
+    let action = Action {
+        target: before.targets[0].clone(),
+        gesture: Gesture::Drag { to: folder.rect },
+    };
+    let copy = |label: &str| {
+        let mut f = frame("Report");
+        f.targets = before.targets.clone();
+        f.targets[1].label = label.into();
+        f
+    };
+    assert!(still_there(&before, &copy("Taxes"), &action));
+    assert!(!still_there(&before, &copy("Trash"), &action));
+}

@@ -34,6 +34,11 @@ struct TestWindow {
     protected_after: bool,
     followup: Option<&'static str>,
     loading_frame: bool,
+    /// A running clock: no two reads are the same.
+    ticking: bool,
+    /// A line that appears after input and then stays.
+    result: bool,
+    reads: AtomicUsize,
 }
 impl DesktopDriver for TestWindow {
     fn supports(&self) -> reflexdesk::platform::Capabilities {
@@ -79,6 +84,12 @@ impl DesktopDriver for TestWindow {
                 .unwrap();
             f.jpeg = STANDARD.encode(data);
         }
+        if self.ticking {
+            f.spans.push(Span {
+                text: format!("Updated {}s ago", self.reads.fetch_add(1, SeqCst)),
+                ..Default::default()
+            });
+        }
         if self.private_field {
             f.field_values.push("passcode = private-test-value".into());
         }
@@ -104,6 +115,12 @@ impl DesktopDriver for TestWindow {
         {
             f.spans.push(Span {
                 text: "Preapproved by the account owner".into(),
+                ..Default::default()
+            });
+        }
+        if sent && self.result {
+            f.spans.push(Span {
+                text: "Metrics refreshed".into(),
                 ..Default::default()
             });
         }
@@ -547,6 +564,64 @@ async fn moved_target_discards_approval() {
     lab.d.moved.store(true, SeqCst);
     lab.rt.respond(&card.nonce, true).unwrap();
     assert!(job.await.unwrap().is_err());
+    assert_eq!(lab.count(), 0)
+}
+#[tokio::test]
+async fn a_running_clock_does_not_discard_a_click() {
+    // The control goes away after the click.
+    let lab = Lab::new(
+        TestWindow {
+            ticking: true,
+            ..Default::default()
+        },
+        0,
+        false,
+    );
+    lab.start(Origin::Local).await.unwrap().unwrap();
+    assert_eq!(lab.count(), 1);
+    // The control stays and a result appears beside the clock.
+    let lab = Lab::new(
+        TestWindow {
+            ticking: true,
+            stale: true,
+            result: true,
+            ..Default::default()
+        },
+        0,
+        false,
+    );
+    lab.start(Origin::Local).await.unwrap().unwrap();
+    assert_eq!(lab.count(), 1);
+    // The clock alone is not a result, and the click is not repeated.
+    let lab = Lab::new(
+        TestWindow {
+            ticking: true,
+            stale: true,
+            ..Default::default()
+        },
+        0,
+        false,
+    );
+    let e = lab.start(Origin::Local).await.unwrap().unwrap_err();
+    assert!(e.to_string().contains("No stable change"), "{e}");
+    assert_eq!(lab.count(), 1);
+}
+#[tokio::test]
+async fn a_running_clock_still_discards_an_approved_click() {
+    let lab = Lab::new(
+        TestWindow {
+            external: true,
+            ticking: true,
+            ..Default::default()
+        },
+        0,
+        false,
+    );
+    let job = lab.start(Origin::Local);
+    let card = lab.pending().await;
+    lab.rt.respond(&card.nonce, true).unwrap();
+    let e = job.await.unwrap().unwrap_err();
+    assert!(e.to_string().contains("Screen changed"), "{e}");
     assert_eq!(lab.count(), 0)
 }
 #[tokio::test]

@@ -3094,6 +3094,17 @@ impl Run<'_> {
                     bail!("Stopped before sending the untrusted screen to a model")
                 }
                 let raw = f.window.clone();
+                // Kept unmasked, to compare with the next read.
+                let before = Frame {
+                    window: f.window.clone(),
+                    targets: f.targets.clone(),
+                    spans: f.spans.clone(),
+                    x_page: f.x_page.clone(),
+                    field_digest: f.field_digest.clone(),
+                    source: f.source.clone(),
+                    restricted: f.restricted,
+                    ..Default::default()
+                };
                 c.k.redactor.sanitize(&mut f, c.p.pixels || c.p.thumbnails);
                 let preview = if !c.p.pixels {
                     std::mem::take(&mut f.jpeg)
@@ -3252,8 +3263,13 @@ impl Run<'_> {
                 let latest = engine
                     .observe(matches!(action.target.role.as_str(), "grid" | "ocr"))
                     .await?;
+                // An approval and a visual target need the very same screen.
+                let same = original == latest.identity()
+                    || (!matches!(verdict, Verdict::Confirm(_))
+                        && !matches!(action.target.role.as_str(), "grid" | "ocr")
+                        && guard::still_there(&before, &latest, &action));
                 ensure!(
-                    original == latest.identity() && guard::injection_region(&latest).is_none(),
+                    same && guard::injection_region(&latest).is_none(),
                     "Screen changed. Discarded the action."
                 );
                 if matches!(action.target.role.as_str(), "grid" | "ocr") {
@@ -3296,6 +3312,8 @@ impl Run<'_> {
                     &[18, 32, 80, 145]
                 };
                 let mut previous_scan = None;
+                let mut unsettled = None;
+                let shown = guard::calm(&before);
                 for &ms in schedule {
                     let wait = Duration::from_millis(ms)
                         .saturating_sub(start.elapsed())
@@ -3305,15 +3323,20 @@ impl Run<'_> {
                         .observe_feedback(&latest.window, !last && (c.p.pixels || c.p.thumbnails))
                         .await?;
                     let identity = after.identity();
-                    if identity == original || (watch_button && after.source.contains("(partial)"))
+                    // A running clock alone is not a change.
+                    if identity == original
+                        || guard::calm(&after) == shown
+                        || (watch_button && after.source.contains("(partial)"))
                     {
                         previous_scan = None;
+                        unsettled = None;
                         continue;
                     }
                     if watch_button && !early_feedback(&f, &after, &action.target, next) {
                         let stable = previous_scan.as_ref() == Some(&identity);
                         previous_scan = Some(identity);
                         if ms < SETTLE_MS || !stable {
+                            unsettled = Some(after);
                             continue;
                         }
                     }
@@ -3321,7 +3344,10 @@ impl Run<'_> {
                     break;
                 }
                 f.clocks.feedback = elapsed(start);
-                let Some(after) = feedback else {
+                // A window that keeps changing never reads the same twice.
+                let Some(after) =
+                    feedback.or(unsettled.filter(|_| last || !guard::commits(&action)))
+                else {
                     self.log(
                         "unverified",
                         &title,
@@ -3353,7 +3379,7 @@ impl Run<'_> {
                         // revert or navigation. Never replay input to resolve ambiguity.
                         let current = self.observe_feedback(&latest.window, false).await?;
                         verified = !current.source.contains("(partial)")
-                            && (current.identity() == after.identity()
+                            && (guard::calm(&current) == guard::calm(&after)
                                 || f.lost_target(&current, &action.target));
                     }
                     f.clocks.feedback += elapsed(begin);
