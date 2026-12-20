@@ -1465,14 +1465,11 @@ impl Desktop {
                     )
                     .await;
                 // The Fish client replaces every failure with one vague line.
-                // Hand it the fixed explanation when there is one, so the
-                // agent can say what happened. Raw errors still stay here.
+                // Hand it the reason instead, so the agent can say what
+                // happened. Secrets and addresses are masked first.
                 if rt.preferences().voice == Speech::Fish {
-                    if let Some((_, why)) = result
-                        .as_ref()
-                        .err()
-                        .and_then(|error| crate::voice::access_error(name, error))
-                    {
+                    if let Err(error) = &result {
+                        let why = crate::voice::spoken_error(name, error, &rt.secrets().redactor);
                         return Ok(json!({"error":why}));
                     }
                 }

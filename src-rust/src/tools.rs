@@ -5,8 +5,9 @@ use crate::{
     model::{short, Origin},
 };
 use anyhow::{bail, ensure, Context, Result};
+use regex::Regex;
 use serde_json::{json, Value};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use uuid::Uuid;
 
 pub const TOOLS:[(&str,&str,&str);6]=[
@@ -83,6 +84,27 @@ pub fn argument<'a>(name: &str, args: &'a Value) -> Result<&'a str> {
         })
         .context("Invalid tool input")
 }
+/// A question about Hover's own log or last failure. A request to send someone
+/// a message that mentions logs is ordinary work, not a question for Hover.
+pub(crate) fn asks_own_log(text: &str) -> bool {
+    static MESSAGE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:send|tell|type|reply|respond|write|message|post|ask|paste|email|submit|thread|terminal|search\s+(?:the|for|online)|google|look\s+up|click|press)\b|[\x22“]").unwrap()
+    });
+    static LOG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:hover(?:['’]?s)?|your|its|own)\s+(?:(?:own|local|recent|activity|error)\s+){0,2}(?:logs?|error\s+history)\b|",
+            r"\b(?:why|what)\s+(?:did|made|caused)\s+(?:you|hover|(?:the|your|that)\s+(?:last\s+|previous\s+)?(?:task|action|request))\s+(?:to\s+)?(?:stop|fail|quit|give\s+up)\w*|",
+            r"\bwhy\s+(?:you|hover)\s+(?:stopp?ed|failed|quit|gave\s+up|stop|fail)\b|",
+            r"^\W*(?:what\s+went\s+wrong|why\s+did\s+(?:it|that)\s+(?:stop|fail))\W*$"
+        )).unwrap()
+    });
+    // Only a verb before the mention counts: "check your logs, don't type
+    // anything" is still a question.
+    LOG.find(text).is_some_and(|m| {
+        let lead = text[..m.start()].trim_start().to_lowercase();
+        !MESSAGE.is_match(lead.strip_prefix("tell me").unwrap_or(&lead))
+    })
+}
 pub async fn client_tool(rt: &Runtime, name: &str, args: Value) -> Result<Value> {
     client_tool_in_call(rt, name, args, None).await
 }
@@ -99,6 +121,7 @@ pub(crate) async fn client_tool_in_call(
         "Private input blocked"
     );
     let result = match name {
+        "inspect_screen" | "run_desktop_task" if asks_own_log(input) => rt.recent_activity(true)?,
         "pause_or_stop_agent" => {
             rt.stop_task();
             if let Some(chat) = chat {
@@ -210,6 +233,34 @@ fn spoken_result(mut value: Value, redactor: &crate::guard::Redactor) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn questions_about_hovers_own_log_are_told_apart_from_other_work() {
+        for yes in [
+            "check your own logs",
+            "Inspect the local Hover logs to investigate why desktop tasks repeatedly stopped",
+            "Use Finder to open the local Hover logs, then inspect entries. Do not send anything.",
+            "Why did that task stop?",
+            "Why did you fail just now",
+            "What went wrong?",
+            "Tell me why you stopped",
+        ] {
+            assert!(asks_own_log(yes), "{yes}");
+        }
+        for no in [
+            "In T3 Code, tell the agent to check the Hover logs",
+            "Reply in this thread: look at your logs and fix it",
+            "What went wrong with the build on this page?",
+            "Look at this page: why did it fail",
+            "Hover over the logs button",
+            "Search the web for \"your logs\"",
+            "Tell me in the thread why you stopped",
+            "Open your activity on GitHub",
+            "Find the server logs in Downloads",
+            "Click Log out",
+        ] {
+            assert!(!asks_own_log(no), "{no}");
+        }
+    }
     #[test]
     fn spoken_choice_keeps_the_checked_tradeoff_and_followup_without_adding_claims() {
         let short =

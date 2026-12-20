@@ -140,6 +140,23 @@ fn launch_allowed_by_goal(goal: &str, nav: &Navigation) -> bool {
             .any(|s| s.trim_end_matches(['.', ',']) == target),
     }
 }
+/// Typing a line break can send a message early, so type one line.
+fn one_line(text: &str) -> String {
+    text.split(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+/// The screen changed before anything was sent, so looking again is safe.
+#[derive(Debug)]
+struct Moved;
+impl std::fmt::Display for Moved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The target moved or the screen changed. I discarded the action.")
+    }
+}
+impl std::error::Error for Moved {}
 fn window_settling(error: &anyhow::Error) -> bool {
     error.to_string() == "Front window changed during capture"
 }
@@ -203,6 +220,10 @@ impl Run<'_> {
         let mut waits = 0;
         let mut count = 0;
         let mut last_verified = false;
+        let mut moved = 0;
+        // A window where something was sent and the result is still unknown.
+        let mut unresolved = None;
+        let mut looked_up = false;
         let current_view = references_current_view(goal);
         let navigation_first = initial_view.is_none() && wants_navigation(goal) && !current_view;
         let mut cached_after = initial_view;
@@ -404,7 +425,7 @@ impl Run<'_> {
                     }
                     ensure!(count >= required_actions(goal),
                         "The execution model stopped before completing all requested steps. Check the current window.");
-                    if !last_verified {
+                    if !last_verified || unresolved.is_some() {
                         self.log(
                             "unverified",
                             "Result unconfirmed",
@@ -562,7 +583,7 @@ impl Run<'_> {
                 } => (
                     Step {
                         goal: if goal.trim().is_empty() { reason } else { goal },
-                        text: Some(text),
+                        text: Some(one_line(&text)),
                         submit,
                         ..Default::default()
                     },
@@ -642,20 +663,56 @@ impl Run<'_> {
                 &action.target.label,
                 &action.target.role,
             ));
+            let types = matches!(action.gesture, Gesture::Type { .. });
+            // Return after typing in a search box only runs the search.
+            let commits =
+                guard::commits(&action) && !(looked_up && matches!(action.gesture, Gesture::Enter));
+            let here = (f.window.pid, f.window.id);
+            ensure!(
+                unresolved != Some(here)
+                    || !(commits || (types && !guard::looks_up(&action.target))),
+                "I sent that once but couldn’t confirm it went through, so I stopped before sending anything else. Check the window."
+            );
             let repeatable = matches!(action.gesture, Gesture::Scroll { .. });
             ensure!(
-                actions.insert(key) || repeatable,
+                actions.insert(key.clone()) || repeatable,
                 "Already sent this action once. I stopped before repeating it."
             );
-            let result = self
+            let result = match self
                 .execute_agent_action(c, &mut f, &step, &pick, &action)
-                .await?;
+                .await
+            {
+                Err(error) if moved < 3 && error.is::<Moved>() => {
+                    // Nothing was sent. Read the window again and choose again.
+                    moved += 1;
+                    actions.remove(&key);
+                    expected = Some((f.window.pid, f.window.id));
+                    self.log(
+                        "observed",
+                        "The window changed first",
+                        "Looking again. Nothing was sent.",
+                        None,
+                        None,
+                        None,
+                    )?;
+                    history.push("The window changed before the last choice was sent, so nothing was sent. Choose again from this window.".into());
+                    continue;
+                }
+                result => result?,
+            };
             if let Some(preview) = result {
                 return Ok(preview);
             }
             let (verified_change, after_frame) =
                 self.verify_agent_action(c, &mut f, &action, &pick).await?;
             last_verified = verified_change;
+            looked_up = types && guard::looks_up(&action.target);
+            if commits {
+                // Landing on another page is also an answer.
+                unresolved =
+                    (!verified_change && guard::same_page(&f, &after_frame)).then_some(here);
+            }
+            let unchanged = guard::calm(&after_frame) == guard::calm(&f);
             if !(c.p.pixels || c.p.thumbnails) {
                 cached_after = Some(after_frame);
             }
@@ -667,6 +724,8 @@ impl Run<'_> {
                 c.k.redactor.display(&action.label()),
                 if last_verified {
                     "Control changed."
+                } else if unchanged {
+                    "Nothing visible changed. Do not repeat it. Use another control, or say what is blocking."
                 } else {
                     "Window changed. Check the result before continuing."
                 }
@@ -808,15 +867,18 @@ impl Run<'_> {
                             && a.label == b.label
                             && a.rect == action.target.rect
                     })
+        } else if visual {
+            latest.identity() == f.identity() && f.matches_visual(&latest)
         } else {
-            latest.identity() == f.identity() && (!visual || f.matches_visual(&latest))
+            guard::still_there(f, &latest, action)
         };
         // This action was chosen before any new suspicious text appeared, so
         // discard it. Asking here would approve the text and the old action.
-        ensure!(
-            same && guard::injection_region(&latest).is_none(),
-            "The target moved or the screen changed. I discarded the action."
-        );
+        if !same || guard::injection_region(&latest).is_some() {
+            // An approval was for the screen on the card. Never carry it over.
+            ensure!(!matches!(verdict, Verdict::Confirm(_)), Moved.to_string());
+            return Err(Moved.into());
+        }
         let latest = self.check_agent_frame(latest).await?;
         platform::validate(&latest, action, &engine.lock, self.ticket)?;
         self.check_drive_mode()?;
@@ -840,17 +902,38 @@ impl Run<'_> {
         pick: &Pick,
     ) -> Result<(bool, Frame)> {
         let start = Instant::now();
-        let original = before.identity();
+        let original = guard::calm(before);
         let mut last = None;
+        let mut latest = None;
+        let mut held: Option<(String, Instant)> = None;
+        // A sent message leaves the box and shows up in the conversation.
+        let letters = |s: &str| {
+            s.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        };
+        let shown = |f: &Frame, text: &str| {
+            let all = f.spans.iter().map(|s| letters(&s.text)).collect::<String>();
+            all.matches(text).count()
+        };
+        let sent = match &action.gesture {
+            Gesture::Type { text, submit: true } => {
+                Some(letters(text).chars().take(80).collect::<String>()).filter(|s| s.len() >= 8)
+            }
+            _ => None,
+        };
         let label = c.k.redactor.display(&action.label());
         for ms in [50, 140, 290, 510, 850, 1350, 2100] {
             tokio::time::sleep(Duration::from_millis(ms).saturating_sub(start.elapsed())).await;
             let after = self
                 .agent_observation(false, Some((before.window.pid, before.window.id)))
                 .await?;
-            let identity = after.identity();
+            let identity = guard::calm(&after);
             if after.source.contains("(partial)") || identity == original {
                 last = None;
+                held = None;
+                latest = Some((false, after));
                 continue;
             }
             let gone = matches!(action.gesture, Gesture::Click | Gesture::Double)
@@ -858,48 +941,86 @@ impl Run<'_> {
             let typed = matches!(action.gesture, Gesture::Type { submit: false, .. })
                 && !after.field_digest.is_empty()
                 && after.field_digest != before.field_digest;
+            let posted = sent.as_ref().is_some_and(|text| {
+                after.field_digest == before.field_digest
+                    && shown(&after, text) > shown(before, text)
+            });
+            let outcome = if gone {
+                Some("Control changed")
+            } else if typed {
+                Some("Field changed")
+            } else if posted {
+                Some("Message shown")
+            } else {
+                None
+            };
             // A transient empty page or a field that reverts on validation
             // must not authorize the next input. Require a stable observation.
-            if last.as_ref() == Some(&identity) {
+            // In a window that never stops changing, the same result has to
+            // last instead.
+            held = outcome.map(|what| {
+                let result = format!("{what} {}", after.field_digest);
+                match held.take() {
+                    Some((earlier, at)) if earlier == result => (earlier, at),
+                    _ => (result, Instant::now()),
+                }
+            });
+            let lasted = held
+                .as_ref()
+                .is_some_and(|(_, at)| at.elapsed() >= Duration::from_millis(400));
+            if last.as_ref() == Some(&identity) || lasted {
                 before.clocks.feedback = elapsed(start);
                 self.log(
-                    if gone || typed { "verified" } else { "changed" },
-                    &label,
-                    if gone {
-                        "Control changed"
-                    } else if typed {
-                        "Field changed"
+                    if outcome.is_some() {
+                        "verified"
                     } else {
-                        "Window changed"
+                        "changed"
                     },
+                    &label,
+                    outcome.unwrap_or("Window changed"),
                     Some(before),
                     Some(pick),
                     Some(action.target.rect),
                 )?;
-                if gone || typed {
-                    self.record_action(
-                        action,
-                        if gone {
-                            "Control changed"
-                        } else {
-                            "Field changed"
-                        },
-                        &c.k.redactor,
-                    );
+                if let Some(what) = outcome {
+                    self.record_action(action, what, &c.k.redactor);
                 }
-                return Ok((gone || typed, after));
+                return Ok((outcome.is_some(), after));
             }
             last = Some(identity);
+            latest = Some((true, after));
         }
         before.clocks.feedback = elapsed(start);
+        let (changed, after) = latest.context("The window could not be read after the input")?;
         self.log(
             "unverified",
             &label,
-            "No stable change. Will not retry.",
+            if changed {
+                "The window keeps changing. Will not retry."
+            } else {
+                "No visible change. Will not retry."
+            },
             Some(before),
             Some(pick),
             Some(action.target.rect),
         )?;
-        bail!("Input sent once. I couldn’t confirm a change and won’t repeat it.")
+        // Never repeated, but not the end either. The next look at the window
+        // decides whether it worked or what else to try.
+        ensure!(
+            !after.source.contains("(partial)"),
+            "Input sent once. I couldn’t confirm a change and won’t repeat it."
+        );
+        Ok((false, after))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn typed_text_becomes_one_line_so_it_cannot_send_early() {
+        assert_eq!(
+            super::one_line("First\u{2028}point.\n\n- second\tpart\u{2029}\r\n"),
+            "First point. - second part"
+        );
     }
 }

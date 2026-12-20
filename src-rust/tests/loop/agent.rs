@@ -32,6 +32,11 @@ struct Device {
     no_tab_adapter: bool,
     /// Models a page that updates by itself: every read has different text.
     live: bool,
+    /// Models a conversation that keeps updating. A sent message shows up in
+    /// it, or nothing tells whether it was sent.
+    chat: Option<bool>,
+    /// Models the control sliding to a new place from this read onward.
+    slides_from: Option<usize>,
     /// Models another window taking the front from this read onward.
     replaced_from: Option<usize>,
     /// Safari's title stays the same when its private toolbar appears.
@@ -81,6 +86,9 @@ impl DesktopDriver for Device {
                 .is_ok()
         {
             anyhow::bail!("Front window changed during capture");
+        }
+        if self.slides_from.is_some_and(|from| read >= from) {
+            self.window.moved.store(true, SeqCst);
         }
         let mut f = self.window.observe(pixels)?;
         if self.live {
@@ -147,6 +155,42 @@ impl DesktopDriver for Device {
         }
         if self.transient_blank && self.window.post_reads.load(SeqCst) == 1 {
             f.targets.clear();
+        }
+        if let Some(echo) = self.chat {
+            let at = |y| Rect {
+                x: 100.,
+                y,
+                w: 400.,
+                h: 30.,
+            };
+            f.targets = vec![
+                Target {
+                    label: "Message".into(),
+                    role: "AXTextArea".into(),
+                    rect: at(600.),
+                    editable: true,
+                    ..Default::default()
+                },
+                Target {
+                    label: "Send".into(),
+                    role: "AXButton".into(),
+                    rect: at(640.),
+                    ..Default::default()
+                },
+            ];
+            let mut lines = vec!["Dana".into(), "Lunch on Friday?".into()];
+            if echo && self.window.writes.load(SeqCst) > 0 {
+                lines.push("Friday at noon works".into());
+            }
+            lines.push(format!("typing {read}"));
+            f.spans = lines
+                .into_iter()
+                .enumerate()
+                .map(|(i, text)| Span {
+                    text,
+                    rect: at(60. + 40. * i as f64),
+                })
+                .collect();
         }
         if self.wrong_window {
             f.window.pid = 22;
@@ -1547,20 +1591,155 @@ async fn approved_launch_survives_a_live_source_window_but_not_a_different_one()
     let e = job.await.unwrap().unwrap_err().to_string();
     assert!(e.contains("The source window changed"), "{e}");
     assert_eq!(lab.launches(), 0);
-    // Without a review nothing was approved, so changed content still stops.
+    // The same holds in YOLO mode, where no card is shown. A chat or a timer
+    // in the source window cannot change which app was chosen.
+    for replaced_from in [None, Some(2)] {
+        let lab = Scenario::new(
+            Device {
+                live: true,
+                replaced_from,
+                ..Default::default()
+            },
+            vec![launch(), done()],
+            screen(),
+        );
+        lab.rt.select_mode(Mode::Yolo, false).unwrap();
+        let result = lab.run(GOAL).await;
+        assert!(lab.rt.card().is_none());
+        if replaced_from.is_some() {
+            let e = result.unwrap_err().to_string();
+            assert!(e.contains("The source window changed"), "{e}");
+            assert_eq!(lab.launches(), 0);
+        } else {
+            assert_eq!(result.unwrap()["verified"], true);
+            assert_eq!(lab.launches(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_window_that_never_stops_changing_can_still_be_used() {
+    // The control disappears after the click, so the click is verified even
+    // though no two reads of this window are ever the same.
     let lab = Scenario::new(
         Device {
             live: true,
             ..Default::default()
         },
-        vec![launch()],
+        vec![click("Refresh Metrics"), done()],
+        screen(),
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let v = lab.run(GOAL).await.unwrap();
+    assert_eq!((lab.clicks(), &v["verified"]), (1, &Value::Bool(true)));
+    // The control stays, so the result is unknown. Say so, and never resend.
+    let lab = Scenario::new(
+        Device {
+            live: true,
+            window: TestWindow {
+                stale: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        vec![click("Refresh Metrics"), click("Refresh Metrics")],
         screen(),
     );
     lab.rt.select_mode(Mode::Yolo, false).unwrap();
     let e = lab.run(GOAL).await.unwrap_err().to_string();
-    assert!(e.contains("The source window changed"), "{e}");
-    assert!(lab.rt.card().is_none());
-    assert_eq!(lab.launches(), 0);
+    assert!(e.contains("repeating"), "{e}");
+    assert_eq!(lab.clicks(), 1);
+}
+
+#[tokio::test]
+async fn a_control_that_slides_away_is_chosen_again_before_anything_is_sent() {
+    let lab = Scenario::new(
+        Device {
+            slides_from: Some(2),
+            ..Default::default()
+        },
+        vec![click("Refresh Metrics"), click("Refresh Metrics"), done()],
+        screen(),
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let v = lab.run(GOAL).await.unwrap();
+    assert_eq!((lab.clicks(), &v["verified"]), (1, &Value::Bool(true)));
+    assert_eq!(lab.screens().len(), 3);
+}
+
+#[tokio::test]
+async fn an_unconfirmed_message_is_never_sent_again_another_way() {
+    let write = |submit| AgentMove::Type {
+        goal: "Reply to Dana".into(),
+        target: Some("el_001".into()),
+        text: "Friday at noon works".into(),
+        submit,
+        reason: String::new(),
+    };
+    let goal = "Reply to Dana in this window";
+    // The message appears in the conversation, so it is confirmed.
+    let lab = Scenario::new(
+        Device {
+            chat: Some(true),
+            ..Default::default()
+        },
+        vec![write(true), done()],
+        screen(),
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let v = lab.run(goal).await.unwrap();
+    assert_eq!((lab.clicks(), &v["verified"]), (1, &Value::Bool(true)));
+    // Nothing shows whether it went. Typing it again, or pressing Send, could
+    // send it twice.
+    let send = AgentMove::Click {
+        goal: "Click Send".into(),
+        target: Some("el_002".into()),
+        double: false,
+        reason: String::new(),
+    };
+    for next in [write(false), send] {
+        let lab = Scenario::new(
+            Device {
+                chat: Some(false),
+                ..Default::default()
+            },
+            vec![write(true), next],
+            screen(),
+        );
+        lab.rt.select_mode(Mode::Yolo, false).unwrap();
+        let e = lab.run(goal).await.unwrap_err().to_string();
+        assert!(e.contains("couldn’t confirm it went through"), "{e}");
+        assert_eq!(lab.clicks(), 1);
+    }
+}
+
+#[tokio::test]
+async fn hover_can_explain_its_own_last_failure() {
+    let lab = Scenario::steps(TestWindow::default(), vec![launch(), launch()]);
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let error = lab
+        .run("Open Notes then click Refresh Metrics")
+        .await
+        .unwrap_err()
+        .to_string();
+    let log = lab.rt.recent_activity(false).unwrap();
+    let answer = log["answer"].as_str().unwrap();
+    assert!(answer.contains(&error), "{answer}");
+    assert!(answer.contains("Open Notes"), "{answer}");
+    assert_eq!(log["activity_newest_first"][0]["minutes_ago"], 0);
+    // The voice service hears why it stopped, not what was asked for.
+    let aloud = lab.rt.recent_activity(true).unwrap().to_string();
+    assert!(aloud.contains("Last stop, 0 minutes ago: "), "{aloud}");
+    assert!(!aloud.contains("Open Notes then"), "{aloud}");
+    // Typed, the same question is answered without touching the screen.
+    let reads = lab.d.observations.load(SeqCst);
+    let typed = lab
+        .rt
+        .run("ask".into(), "Check your own logs".into(), Origin::Local)
+        .await
+        .unwrap();
+    assert!(typed["answer"].as_str().unwrap().contains(&error));
+    assert_eq!(lab.d.observations.load(SeqCst), reads);
 }
 
 #[tokio::test]
@@ -1776,10 +1955,12 @@ async fn a_transient_blank_view_cannot_authorize_another_step() {
         vec![click("Refresh Metrics"), done()],
         screen(),
     );
-    let e = lab.run(GOAL).await.unwrap_err();
-    assert!(e.to_string().contains("won’t repeat"), "{e}");
+    // The planner may look again, but nothing is called done or sent twice.
+    let v = lab.run(GOAL).await.unwrap();
+    assert_eq!(v["verified"], false);
+    assert_ne!(v["answer"], "Refreshed");
     assert_eq!(lab.clicks(), 1);
-    assert_eq!(lab.screens(), [true]);
+    assert_eq!(lab.screens(), [true, true]);
 }
 
 #[tokio::test]

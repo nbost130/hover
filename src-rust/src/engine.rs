@@ -1612,6 +1612,78 @@ impl Runtime {
             Ok(json!({"matches":self.store.recall(q,&vec)?}))
         }
     }
+    /// What Hover did recently and why it stopped, from its own journal. Read
+    /// locally, so a question about its logs never becomes a hunt for a file.
+    /// `aloud` is for the voice service: outcomes and reasons only, without the
+    /// requests and control names, which can quote private messages.
+    pub fn recent_activity(&self, aloud: bool) -> Result<Value> {
+        use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+        let ago = |at: &str| {
+            let then = OffsetDateTime::parse(at, &Rfc3339).ok()?;
+            Some((OffsetDateTime::now_utc() - then).whole_minutes())
+        };
+        let redactor = self.secrets().redactor;
+        let mut tasks = Vec::<(String, Value)>::new();
+        for r in self.store.history()? {
+            if tasks.last().is_none_or(|(id, _)| *id != r.req_id) {
+                tasks.push((
+                    r.req_id.clone(),
+                    json!({"minutes_ago":ago(&r.at),"request":"","steps":[]}),
+                ));
+            }
+            let task = &mut tasks.last_mut().unwrap().1;
+            if r.phase == "routing" && task["request"] == "" {
+                if !aloud {
+                    task["request"] = json!(redactor.display(&r.message));
+                }
+                continue;
+            }
+            let line = if aloud {
+                match r.phase.as_str() {
+                    "stopped" => format!(
+                        "stopped: {}",
+                        crate::voice::spoken_reason(&r.message, &redactor)
+                    ),
+                    "unverified" => {
+                        "unverified: Sent once, but the result could not be confirmed.".into()
+                    }
+                    phase => phase.to_string(),
+                }
+            } else if r.reason.is_empty() {
+                format!("{}: {}", r.phase, r.message)
+            } else {
+                format!("{}: {} ({})", r.phase, r.message, r.reason)
+            };
+            if let Some(steps) = task["steps"].as_array_mut() {
+                steps.push(json!(redactor.display(&line)));
+            }
+        }
+        let recent = tasks
+            .into_iter()
+            .rev()
+            .take(6)
+            .map(|(_, v)| v)
+            .collect::<Vec<_>>();
+        let last = recent
+            .iter()
+            .find_map(|t| {
+                let steps = t["steps"].as_array()?;
+                let stop = steps.iter().rev().find_map(|s| {
+                    let s = s.as_str()?;
+                    s.strip_prefix("stopped: ")
+                        .or_else(|| s.strip_prefix("unverified: "))
+                })?;
+                let ago = t["minutes_ago"].as_i64().unwrap_or_default();
+                let request = t["request"].as_str().unwrap_or_default();
+                Some(if request.is_empty() {
+                    format!("Last stop, {ago} minutes ago: {stop}")
+                } else {
+                    format!("Last stop, {ago} minutes ago: {stop} Request: {request}")
+                })
+            })
+            .unwrap_or_else(|| "No task has stopped with an error recently.".into());
+        Ok(json!({"answer":last,"activity_newest_first":recent}))
+    }
     pub async fn inspect(&self, q: &str) -> Result<Value> {
         self.inspect_in_chat(q, None).await
     }
@@ -2760,6 +2832,9 @@ impl Run<'_> {
         if let Some((save, text)) = memory_command(goal) {
             return engine.memory(save, text).await;
         }
+        if self.origin == Origin::Local && crate::tools::asks_own_log(goal) {
+            return engine.recent_activity(false);
+        }
         if let Some(text) = caption_command(goal) {
             ensure!(self.origin == Origin::Local, "Local command only");
             engine.event("label", json!({"message":short(text,80)}));
@@ -3251,6 +3326,16 @@ impl Run<'_> {
                 );
                 f = self.clear_screen(f).await?;
                 let raw = f.window.clone();
+                let before = Frame {
+                    window: f.window.clone(),
+                    targets: f.targets.clone(),
+                    spans: f.spans.clone(),
+                    x_page: f.x_page.clone(),
+                    field_digest: f.field_digest.clone(),
+                    source: f.source.clone(),
+                    restricted: f.restricted,
+                    ..Default::default()
+                };
                 c.k.redactor.sanitize(&mut f, c.p.pixels || c.p.thumbnails);
                 let preview = if !c.p.pixels {
                     std::mem::take(&mut f.jpeg)
@@ -3418,8 +3503,11 @@ impl Run<'_> {
                     .observe(matches!(action.target.role.as_str(), "grid" | "ocr"))
                     .await?;
                 self.known(&mut latest);
+                let same = original == latest.identity()
+                    || (!matches!(action.target.role.as_str(), "grid" | "ocr")
+                        && guard::still_there(&before, &latest, &action));
                 ensure!(
-                    original == latest.identity() && guard::injection_region(&latest).is_none(),
+                    same && guard::injection_region(&latest).is_none(),
                     "Screen changed. Discarded the action."
                 );
                 if matches!(action.target.role.as_str(), "grid" | "ocr") {
@@ -3462,6 +3550,7 @@ impl Run<'_> {
                     &[18, 32, 80, 145]
                 };
                 let mut previous_scan = None;
+                let mut unsettled = None;
                 for &ms in schedule {
                     let wait = Duration::from_millis(ms)
                         .saturating_sub(start.elapsed())
@@ -3474,12 +3563,14 @@ impl Run<'_> {
                     if identity == original || (watch_button && after.source.contains("(partial)"))
                     {
                         previous_scan = None;
+                        unsettled = None;
                         continue;
                     }
                     if watch_button && !early_feedback(&f, &after, &action.target, next) {
                         let stable = previous_scan.as_ref() == Some(&identity);
                         previous_scan = Some(identity);
                         if ms < SETTLE_MS || !stable {
+                            unsettled = Some(after);
                             continue;
                         }
                     }
@@ -3487,7 +3578,8 @@ impl Run<'_> {
                     break;
                 }
                 f.clocks.feedback = elapsed(start);
-                let Some(after) = feedback else {
+                // A window with a running timer never reads the same twice.
+                let Some(after) = feedback.or(unsettled) else {
                     self.log(
                         "unverified",
                         &title,
@@ -3525,7 +3617,7 @@ impl Run<'_> {
                         // revert or navigation. Never replay input to resolve ambiguity.
                         let current = self.observe_feedback(&latest.window, false).await?;
                         verified = !current.source.contains("(partial)")
-                            && (current.identity() == after.identity()
+                            && (guard::calm(&current) == guard::calm(&after)
                                 || f.lost_target(&current, &action.target));
                     }
                     f.clocks.feedback += elapsed(begin);
