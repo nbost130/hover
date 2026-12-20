@@ -266,6 +266,8 @@ struct Unresolved {
     window: (u32, u64),
     // The message, and how often it was on screen before.
     text: Option<(String, usize)>,
+    // The box it was typed in.
+    place: Rect,
 }
 fn letters(s: &str) -> String {
     s.chars()
@@ -273,8 +275,17 @@ fn letters(s: &str) -> String {
         .flat_map(char::to_lowercase)
         .collect()
 }
-fn shown(f: &Frame, text: &str) -> usize {
-    let all = f.spans.iter().map(|s| letters(&s.text)).collect::<String>();
+/// How often `text` shows above the box at `place`, not in a sidebar or the box.
+fn shown(f: &Frame, text: &str, place: Rect) -> usize {
+    let all = f
+        .spans
+        .iter()
+        .filter(|s| {
+            let (x, y) = s.rect.center();
+            x >= place.x - 40. && x <= place.x + place.w + 40. && !place.contains((x, y))
+        })
+        .map(|s| letters(&s.text))
+        .collect::<String>();
     all.matches(text).count()
 }
 /// What to look for in the conversation after sending this.
@@ -492,7 +503,7 @@ impl Run<'_> {
                         && wait
                             .text
                             .as_ref()
-                            .is_some_and(|(text, before)| shown(f, text) > *before)
+                            .is_some_and(|(text, before)| shown(f, text, wait.place) > *before)
                 }) {
                     unresolved = None;
                     last_verified = true;
@@ -1132,9 +1143,10 @@ impl Run<'_> {
                             unresolved = Some(Unresolved {
                                 window: here,
                                 text: posted_text(&action).map(|text| {
-                                    let before = shown(&f, &text);
+                                    let before = shown(&f, &text, action.target.rect);
                                     (text, before)
                                 }),
+                                place: action.target.rect,
                             });
                         }
                         actions.entry(key).or_default().push(now);
@@ -1184,9 +1196,10 @@ impl Run<'_> {
                     unresolved = Some(Unresolved {
                         window: here,
                         text: posted_text(&action).map(|text| {
-                            let before = shown(&f, &text);
+                            let before = shown(&f, &text, action.target.rect);
                             (text, before)
                         }),
+                        place: action.target.rect,
                     });
                 } else if unresolved.as_ref().is_some_and(|wait| wait.window == here) {
                     unresolved = None;
@@ -1484,6 +1497,8 @@ impl Run<'_> {
         platform::validate(&latest, action, &engine.lock, self.ticket)?;
         self.check_drive_mode()?;
         f.clocks.safety += elapsed(start);
+        // A sent message is looked for against the window just before sending.
+        f.spans.clone_from(&latest.spans);
         let (dev, lock, t, a) = (
             engine.device.clone(),
             engine.lock.clone(),
@@ -1581,7 +1596,8 @@ impl Run<'_> {
                 && after.field_digest != before.field_digest;
             let posted = sent.as_ref().is_some_and(|text| {
                 after.field_digest == before.field_digest
-                    && shown(&after, text) > shown(before, text)
+                    && shown(&after, text, action.target.rect)
+                        > shown(before, text, action.target.rect)
             });
             let outcome = if question(&after) {
                 Some("It asks to confirm")

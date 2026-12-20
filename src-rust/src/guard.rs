@@ -519,13 +519,29 @@ fn same_pane(before: &Frame, after: &Frame, rect: Rect) -> bool {
     if old.is_empty() != new.is_empty() || (!old.is_empty() && kept * 2 <= old.len()) {
         return false;
     }
-    // The heading often sits left of a centred text box.
-    let around = column(after, 240.);
-    !column(before, 240.).iter().take(2).any(|(text, at)| {
-        around
-            .iter()
-            .any(|(now, r)| r.x == at.x && r.y == at.y && now != text)
-    })
+    if old.is_empty() {
+        // Nothing above the box says which conversation it is.
+        return calm(before) == calm(after);
+    }
+    // The heading often sits left of a centred text box. It must still be
+    // there, and nothing else may sit where it was.
+    let (heading, around) = (column(before, 240.), column(after, 240.));
+    heading
+        .first()
+        .is_some_and(|(text, _)| around.iter().any(|(now, _)| now == text))
+        && !heading.iter().take(2).any(|(text, at)| {
+            around
+                .iter()
+                .any(|(now, r)| r.x == at.x && r.y == at.y && now != text)
+        })
+}
+/// Whether exactly one control in the window has this name, of any kind.
+fn named_once(f: &Frame, label: &str) -> bool {
+    f.targets
+        .iter()
+        .filter(|t| t.label.trim().eq_ignore_ascii_case(label.trim()))
+        .count()
+        == 1
 }
 /// Whether `target` is at the same place in both reads and still belongs to
 /// the same thing.
@@ -575,8 +591,8 @@ fn same_control(before: &Frame, after: &Frame, target: &Target, exact: bool) -> 
             && !VAGUE.is_match(target.label.trim())
             && !danger(&format!("{} {}", target.label, target.context))
             && !danger(&now.context)
-            && before.targets.iter().filter(same).count() == 1
-            && after.targets.iter().filter(same).count() == 1)
+            && named_once(before, &target.label)
+            && named_once(after, &target.label))
 }
 /// Whether an action chosen on `before` still means the same on `after`, a
 /// later read. Chats, timers and feeds change constantly, so only what the

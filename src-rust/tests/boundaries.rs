@@ -431,6 +431,18 @@ fn a_changing_window_keeps_a_control_only_while_it_is_the_same_one() {
         &with("Open", "Draft"),
         &with("Open", "Delete account")
     ));
+    // A harmless name counts only if nothing else in the window has it.
+    assert!(holds(&with("Open", "Draft"), &with("Open", "Report")));
+    let twin = |context: &str| {
+        let mut f = with("Open", context);
+        let mut link = f.targets[0].clone();
+        link.role = "link".into();
+        link.label = " open ".into();
+        link.rect.y += 200.;
+        f.targets.push(link);
+        f
+    };
+    assert!(!holds(&twin("Draft"), &twin("Report")));
     // A vague button may belong to another dialog, and a row's name can be far
     // from its button.
     assert!(!holds(
@@ -524,6 +536,17 @@ fn a_text_box_and_the_return_key_stay_with_their_conversation() {
         assert!(!check(&dana, &lee));
         assert!(!check(&dana, &twin));
     }
+    // Another conversation whose heading sits elsewhere is not this one.
+    let mut moved = dana.clone();
+    moved.spans[0].text = "Lee".into();
+    moved.spans[0].rect.y -= 30.;
+    assert!(!typing(&dana, &moved));
+    // With nothing above the box, the rest of the window has to stay.
+    let empty = chat(&[]);
+    let mut elsewhere = chat(&[]);
+    elsewhere.spans.push(text("Lee"));
+    assert!(typing(&empty, &chat(&[])));
+    assert!(!typing(&empty, &elsewhere));
     // Return goes to the focus, so a draft that changed or a new dialog stops it.
     let mut draft = more;
     draft.field_digest = "other".into();

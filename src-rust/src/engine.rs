@@ -3825,7 +3825,9 @@ impl Run<'_> {
                 }
                 f.clocks.feedback = elapsed(start);
                 // A window with a running timer never reads the same twice.
-                let Some(after) = feedback.or(unsettled) else {
+                let Some(after) =
+                    feedback.or(unsettled.filter(|_| last || !guard::commits(&action)))
+                else {
                     self.log(
                         "unverified",
                         &title,
