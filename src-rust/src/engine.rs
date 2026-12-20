@@ -70,7 +70,7 @@ pub(crate) fn stop_request(goal: &str) -> bool {
 pub(crate) fn memory_command(goal: &str) -> Option<(bool, &str)> {
     static RECALL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(concat!(
-            r"(?i)^(?:recall|what did i (?:tell|say to) you about|what do you (?:remember|know) about|",
+            r"(?i)^(?:recall|what did i (?:tell|say to|ask) you(?: to remember)? about|what do you (?:remember|know) about|",
             r"do you remember(?: what i (?:said|told you) about)?|remind me (?:what i said )?about)\s+(?P<q>.+)$"
         ))
         .unwrap()
@@ -573,6 +573,9 @@ fn screen_question(goal: &str) -> bool {
         "can you see ",
         "can you read ",
         "can you summarize ",
+        "does this page ",
+        "does this window ",
+        "is this page ",
     ]
     .iter()
     .any(|prefix| q.starts_with(prefix));
@@ -645,6 +648,7 @@ fn small_talk(text: &str) -> bool {
         regex::Regex::new(concat!(
             r"^(?:(?:hi|hey|hello|yo|howdy)(?: there| hover)?[,! ]*)?",
             r"(?:good (?:morning|afternoon|evening|night)|how are you(?: doing)?(?: today)?|",
+            r"how(?:'s|’s| is) your day(?: going)?|how was your day|",
             r"how(?:'s|’s| is) it going|what(?:'s|’s| is) up|thanks(?: a lot)?|",
             r"thank you(?: so much| very much)?)?(?: today| tonight| man| buddy| friend| there)?[.!? ]*$"
         ))
@@ -775,11 +779,18 @@ fn looks_like_desktop_nav(goal: &str) -> bool {
     {
         return false;
     }
-    let q = q
-        .strip_prefix("please ")
-        .or_else(|| q.strip_prefix("can you "))
-        .or_else(|| q.strip_prefix("could you "))
-        .unwrap_or(&q);
+    if [
+        "would you mind clicking the button",
+        "do you mind clicking the button",
+    ]
+    .iter()
+    .any(|v| {
+        q.strip_prefix(v)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', '?', '.']))
+    }) {
+        return true;
+    }
+    let q = crate::utterance::lead(&q);
     [
         "go on ",
         "go to ",
@@ -795,6 +806,10 @@ fn looks_like_desktop_nav(goal: &str) -> bool {
         "open ",
         "launch ",
         "play ",
+        "select the button ",
+        "select the tab ",
+        "select the menu item ",
+        "select the checkbox ",
         "double-click ",
         "double click ",
         "type ",
@@ -4306,6 +4321,32 @@ mod asset_tests {
         assert_eq!(chat.turns[3]["request"], "entry 5");
         assert!(plain_question("What is the result? Just give the number."));
         assert!(screen_question("Can you summarize this page?"));
+        assert!(screen_question("Does this page show a total?"));
+        assert_eq!(
+            discovery::grok_prompt("Hand this over to Grok explain Rust", false).as_deref(),
+            Some("explain Rust")
+        );
+        assert!(
+            discovery::grok_prompt("Don't hand this over to Grok explain Rust", false).is_none()
+        );
+        for goal in [
+            "Could you please select the tab called History?",
+            "Would you mind clicking the button?",
+            "Please can you click the next result?",
+        ] {
+            assert_eq!(
+                local_route(goal),
+                Some((Lane::DesktopReflex, true)),
+                "{goal}"
+            );
+        }
+        assert!(displays::is_window_procedure(
+            "Can you make this window as big as it goes, like fill the whole screen"
+        ));
+        assert!(!displays::is_window_procedure("expand"));
+        assert!(!displays::is_window_procedure(
+            "expand this window only if it is empty"
+        ));
         assert!(!screen_question("Look at this page and click next"));
         let planning = PlanningContext::default();
         assert!(!needs_initial_screen("Hi, how are you?", &planning));
