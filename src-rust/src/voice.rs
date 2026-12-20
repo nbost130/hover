@@ -132,6 +132,16 @@ pub(crate) fn access_error(
             "window_changed",
             "The window changed while Hover was working, so it stopped. Ask the user to leave that window in front, then try once more.",
         ))
+    } else if message.starts_with("Input sent once.") || message.starts_with("Action sent once.") {
+        Some((
+            "input_unconfirmed",
+            "Hover pressed a control once but could not confirm what changed, so it stopped. The task may be unfinished. Ask the user to check the window before trying again. Do not claim it worked.",
+        ))
+    } else if message.starts_with("Task unfinished. I requested") {
+        Some((
+            "open_unconfirmed",
+            "Hover asked for that app or page to open but could not confirm its window, so the remaining steps did not run. Ask the user to bring it to the front, then try again.",
+        ))
     } else if message.starts_with("Screen capture unavailable") {
         Some((
             "screen_recording",
@@ -1064,6 +1074,14 @@ mod tests {
                 "window_changed",
             ),
             ("Front window changed during capture", "window_changed"),
+            (
+                "Input sent once. I couldn’t confirm a change and won’t repeat it.",
+                "input_unconfirmed",
+            ),
+            (
+                "Task unfinished. I requested Notes but couldn’t confirm the destination, so the remaining steps did not run.",
+                "open_unconfirmed",
+            ),
         ] {
             let error = anyhow::anyhow!(raw);
             let (found, text) = access_error("run_desktop_task", &error).unwrap();

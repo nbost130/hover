@@ -140,14 +140,29 @@ fn launch_allowed_by_goal(goal: &str, nav: &Navigation) -> bool {
             .any(|s| s.trim_end_matches(['.', ',']) == target),
     }
 }
+fn window_settling(error: &anyhow::Error) -> bool {
+    error.to_string() == "Front window changed during capture"
+}
 impl Run<'_> {
     pub(super) async fn agent_observation(
         &mut self,
         pixels: bool,
         expected: Option<(u32, u64)>,
     ) -> Result<Frame> {
-        self.ready().await?;
-        let frame = self.engine.observe(pixels).await?;
+        // A window that has just opened can still be moving or changing its
+        // title, which fails one read. Read again for about a second. This
+        // sends no input, and the expected window is still checked below.
+        let mut reads = 0;
+        let frame = loop {
+            self.ready().await?;
+            match self.engine.observe(pixels).await {
+                Err(error) if reads < 4 && window_settling(&error) => {
+                    reads += 1;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                result => break result?,
+            }
+        };
         if let Some((pid, id)) = expected {
             ensure!(
                 frame.window.pid == pid && (id == 0 || frame.window.id == id),

@@ -36,6 +36,8 @@ struct Device {
     replaced_from: Option<usize>,
     /// Safari's title stays the same when its private toolbar appears.
     private_toolbar_after_review: bool,
+    /// Reads that fail after a launch because the new window is still moving.
+    unsettled_reads: AtomicUsize,
 }
 impl DesktopDriver for Device {
     fn supports(&self) -> reflexdesk::platform::Capabilities {
@@ -72,6 +74,14 @@ impl DesktopDriver for Device {
     }
     fn observe(&self, pixels: bool) -> Result<Frame> {
         let read = self.observations.fetch_add(1, SeqCst) + 1;
+        if !self.destinations.lock().unwrap().is_empty()
+            && self
+                .unsettled_reads
+                .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            anyhow::bail!("Front window changed during capture");
+        }
         let mut f = self.window.observe(pixels)?;
         if self.live {
             f.spans.push(Span {
@@ -2254,4 +2264,28 @@ async fn saved_browser_workflow_resolves_fresh_links_and_keeps_follow_up_in_scop
         second.d.browser_page(false).unwrap().unwrap().tab_ids,
         [1, 99]
     );
+}
+
+#[tokio::test]
+async fn a_window_still_opening_is_read_again_but_never_forever() {
+    for (failures, finishes) in [(2, true), (1000, false)] {
+        let lab = Scenario::new(
+            Device {
+                unsettled_reads: AtomicUsize::new(failures),
+                ..Device::default()
+            },
+            vec![launch(), click("Refresh Metrics"), done()],
+            screen(),
+        );
+        lab.rt.select_mode(Mode::Yolo, false).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(8),
+            lab.run("Open Notes then click Refresh Metrics"),
+        )
+        .await
+        .expect("The re-read must be bounded");
+        assert_eq!(result.is_ok(), finishes, "{result:?}");
+        assert_eq!(lab.launches(), 1);
+        assert_eq!(lab.clicks(), usize::from(finishes));
+    }
 }
