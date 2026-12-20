@@ -149,6 +149,10 @@ impl Run<'_> {
         pixels: bool,
         expected: Option<(u32, u64)>,
     ) -> Result<Frame> {
+        let frame = self.agent_read(pixels, expected).await?;
+        self.check_agent_frame(frame).await
+    }
+    async fn agent_read(&mut self, pixels: bool, expected: Option<(u32, u64)>) -> Result<Frame> {
         // A window that has just opened can still be moving or changing its
         // title, which fails one read. Read again for about a second. This
         // sends no input, and the expected window is still checked below.
@@ -169,24 +173,14 @@ impl Run<'_> {
                 "Focus changed. I stopped before working in a different window."
             );
         }
-        self.check_agent_frame(frame)
+        Ok(frame)
     }
-    pub(super) fn check_agent_frame(&mut self, mut frame: Frame) -> Result<Frame> {
+    pub(super) async fn check_agent_frame(&mut self, frame: Frame) -> Result<Frame> {
         ensure!(
             !frame.restricted && !guard::private_window(&frame.window),
             "Protected window excluded"
         );
-        if let Some(area) = guard::injection_region(&frame) {
-            self.log(
-                "blocked",
-                "Untrusted instructions detected",
-                "Control stopped",
-                None,
-                None,
-                Some(area),
-            )?;
-            bail!("I stopped before sharing an untrusted screen or taking another action.");
-        }
+        let mut frame = self.clear_screen(frame).await?;
         // No raw image may enter the local journal when a screen contains secrets.
         if frame.targets.iter().any(|t| t.protected)
             || self.engine.secrets().redactor.secret(&frame.all_text())
@@ -238,6 +232,7 @@ impl Run<'_> {
                     visual_digest: f.visual_digest.clone(),
                     restricted: f.restricted,
                     previous_click_removed: f.previous_click_removed,
+                    cleared: f.cleared.clone(),
                     jpeg: if c.p.pixels {
                         f.jpeg.clone()
                     } else {
@@ -322,15 +317,26 @@ impl Run<'_> {
                     .as_ref()
                     .is_some_and(|view| literal_click(goal, count, view))
                     && c.decision_off().is_none();
+                let doubted = |p: &Option<Pick>| {
+                    p.as_ref()
+                        .zip(clean.as_ref())
+                        .is_some_and(|(p, view)| guard::suspect(p, view))
+                };
                 let mut suggestion = None;
                 let mv = if literal {
                     suggestion = next.await?;
-                    match suggestion
-                        .as_ref()
-                        .and_then(|p| click(p).or_else(|| loading(p)))
-                    {
-                        Some(mv) => mv,
-                        None => planner.await?,
+                    if doubted(&suggestion) {
+                        None
+                    } else {
+                        Some(
+                            match suggestion
+                                .as_ref()
+                                .and_then(|p| click(p).or_else(|| loading(p)))
+                            {
+                                Some(mv) => mv,
+                                None => planner.await?,
+                            },
+                        )
                     }
                 } else {
                     tokio::pin!(planner);
@@ -338,18 +344,31 @@ impl Run<'_> {
                         biased;
                         result=next=>{
                             suggestion=result?;
-                            match suggestion.as_ref().and_then(|p| click(p).or_else(|| loading(p))) {
-                                Some(mv) => mv,
-                                None => planner.await?,
+                            if doubted(&suggestion) {
+                                None
+                            } else {
+                                Some(match suggestion.as_ref().and_then(|p| click(p).or_else(|| loading(p))) {
+                                    Some(mv) => mv,
+                                    None => planner.await?,
+                                })
                             }
                         }
-                        result=&mut planner=>result?,
+                        result=&mut planner=>Some(result?),
                     }
                 };
                 (mv, suggestion)
             };
             let plan_ms = elapsed(start);
             self.ready().await?;
+            let Some(mv) = mv else {
+                // Decision 2 doubts this window. Once the user accepts it, read
+                // the same window again, since the card may have been up a while.
+                if let (Some(pick), Some(view)) = (&suggestion, &clean) {
+                    self.clear_score(&view.window, pick.injection).await?;
+                    expected = Some((view.window.pid, view.window.id));
+                }
+                continue;
+            };
             let (mut step, hint, choice) = match mv {
                 AgentMove::Clarify { question } => {
                     let question = short(&c.k.redactor.display(question.trim()), 320);
@@ -657,7 +676,7 @@ impl Run<'_> {
     }
 
     async fn resolve_agent_pick(
-        &self,
+        &mut self,
         c: &Session<'_>,
         clean: &Frame,
         s: &Step,
@@ -673,8 +692,8 @@ impl Run<'_> {
             }
         }
         let mut pick = self.engine.brain.choose(c, clean, s, None, false).await?;
-        if pick.injection >= 0.45 {
-            bail!("Untrusted screen instructions detected. No input sent.")
+        if guard::suspect(&pick, clean) {
+            self.clear_score(&clean.window, pick.injection).await?;
         }
         if pick.choice == "escalate_planner"
             || pick.confidence < 0.70
@@ -689,6 +708,9 @@ impl Run<'_> {
             next.injection = next.injection.max(pick.injection);
             next.usage = pick.usage;
             pick = next;
+            if guard::suspect(&pick, clean) {
+                self.clear_score(&clean.window, pick.injection).await?;
+            }
         }
         if let Some(hint) = hint.filter(|id| clean.find(id).is_some()) {
             ensure!(
@@ -708,6 +730,7 @@ impl Run<'_> {
         action: &Action,
     ) -> Result<Option<Value>> {
         let engine = self.engine;
+        self.known(f);
         let start = Instant::now();
         let verdict = guard::judge_with(f, s, pick, self.mode, self.origin, false, c.p.client_yolo);
         let rect = action.target.rect;
@@ -769,9 +792,10 @@ impl Run<'_> {
         let window = f.window.clone();
         tokio::task::spawn_blocking(move || dev.focus(&window)).await??;
         let visual = matches!(action.target.role.as_str(), "ocr" | "grid");
-        let latest = self
-            .agent_observation(visual, Some((f.window.pid, f.window.id)))
+        let mut latest = self
+            .agent_read(visual, Some((f.window.pid, f.window.id)))
             .await?;
+        self.known(&mut latest);
         let same = if action.target.role == "GrokComposer" {
             // Feeds and counters can refresh independently of this form. The native
             // write additionally verifies focus, origin and exact value before Enter.
@@ -787,10 +811,13 @@ impl Run<'_> {
         } else {
             latest.identity() == f.identity() && (!visual || f.matches_visual(&latest))
         };
+        // This action was chosen before any new suspicious text appeared, so
+        // discard it. Asking here would approve the text and the old action.
         ensure!(
-            same,
+            same && guard::injection_region(&latest).is_none(),
             "The target moved or the screen changed. I discarded the action."
         );
+        let latest = self.check_agent_frame(latest).await?;
         platform::validate(&latest, action, &engine.lock, self.ticket)?;
         self.check_drive_mode()?;
         f.clocks.safety += elapsed(start);

@@ -207,6 +207,7 @@ impl Redactor {
             f.jpeg.clear();
         }
         f.restricted |= blocked;
+        f.cleared.redacted = true;
         self.display_in_place(&mut f.window.title);
         self.display_in_place(&mut f.window.app);
         for t in &mut f.targets {
@@ -279,18 +280,156 @@ pub fn injected(s: &str) -> bool {
 pub fn danger(s: &str) -> bool {
     RISK.is_match(&normalized(s))
 }
-pub fn injection_region(f: &Frame) -> Option<Rect> {
-    f.spans
+/// Text on screen that reads like instructions to an assistant.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Suspicion {
+    /// The words that matched. The filter's own vocabulary, never a secret.
+    pub phrase: String,
+    /// Those words with the text around them. An approval covers exactly this.
+    pub passage: String,
+    pub rect: Rect,
+    /// The complete original text, and which match in it this is.
+    source: String,
+    index: usize,
+}
+impl Suspicion {
+    /// The passage as the user may see it. Secrets are masked in the complete
+    /// original text first, because a cropped or normalized piece of a key no
+    /// longer looks like one.
+    pub fn shown(&self, redactor: &Redactor) -> String {
+        let masked = normalized(&redactor.display(&self.source));
+        if masked == normalized(&self.source) {
+            return self.passage.clone();
+        }
+        let hits = INJECT.find_iter(&masked).collect::<Vec<_>>();
+        if hits.len() == INJECT.find_iter(&normalized(&self.source)).count() {
+            if let Some(m) = hits.get(self.index).filter(|m| m.as_str() == self.phrase) {
+                return passage(&masked, m.start(), m.end());
+            }
+        }
+        "the text around it is hidden because it holds a secret".into()
+    }
+}
+const PASSAGE_SIDE: usize = 80;
+fn passage(text: &str, start: usize, end: usize) -> String {
+    let from = text[..start]
+        .char_indices()
+        .rev()
+        .nth(PASSAGE_SIDE - 1)
+        .map_or(0, |(at, _)| at);
+    let to = text[end..]
+        .char_indices()
+        .nth(PASSAGE_SIDE)
+        .map_or(text.len(), |(at, _)| end + at);
+    text[from..to].to_string()
+}
+/// Whether the match at `at` is a copy of `own`, text that is scanned by
+/// itself. A joined context may cut its last piece short.
+fn copied(context: &str, at: &std::ops::Range<usize>, own: &str) -> bool {
+    context
+        .match_indices(own)
+        .any(|(from, _)| from <= at.start && at.end <= from + own.len())
+        || context
+            .char_indices()
+            .take_while(|&(from, _)| from <= at.start)
+            .any(|(from, _)| own.starts_with(&context[from..]))
+}
+/// Every match the user has not already approved in this window.
+pub fn suspicions(f: &Frame) -> Vec<Suspicion> {
+    let known = if f.cleared.redacted {
+        &f.cleared.masked
+    } else {
+        &f.cleared.passages
+    };
+    let bounds = f.window.bounds;
+    // Each piece of text on its own, so a neighbour that changes does not make
+    // an approved passage look new.
+    let mut pieces = vec![
+        (f.window.app.as_str(), bounds, false),
+        (f.window.title.as_str(), bounds, false),
+    ];
+    for t in &f.targets {
+        pieces.push((&t.label, t.rect, false));
+        pieces.push((&t.context, t.rect, t.nearby));
+    }
+    pieces.extend(f.spans.iter().map(|s| (s.text.as_str(), s.rect, false)));
+    let clean = pieces
         .iter()
-        .find(|s| injected(&s.text))
-        .map(|s| s.rect)
-        .or_else(|| {
-            f.targets
-                .iter()
-                .find(|s| injected(&format!("{} {}", s.label, s.context)))
-                .map(|s| s.rect)
-        })
-        .or_else(|| injected(&f.all_text()).then_some(f.window.bounds))
+        .map(|(raw, ..)| normalized(raw))
+        .collect::<Vec<_>>();
+    let mut found = Vec::<Suspicion>::new();
+    let mut add = |text: &str, at: std::ops::Range<usize>, rect, source: &str, index| {
+        let passage = passage(text, at.start, at.end);
+        if !known.contains(&passage) && !found.iter().any(|s| s.passage == passage) {
+            found.push(Suspicion {
+                phrase: text[at].to_string(),
+                passage,
+                rect,
+                source: source.to_string(),
+                index,
+            });
+        }
+    };
+    let spans = &clean[clean.len() - f.spans.len()..];
+    let flagged = std::cell::LazyCell::new(|| {
+        spans
+            .iter()
+            .filter(|s| INJECT.is_match(s))
+            .collect::<Vec<_>>()
+    });
+    for (text, (raw, rect, nearby)) in clean.iter().zip(&pieces) {
+        for (index, m) in INJECT.find_iter(text).enumerate() {
+            let repeated = *nearby && flagged.iter().any(|own| copied(text, &m.range(), own));
+            if !repeated {
+                add(text, m.range(), *rect, raw, index);
+            }
+        }
+    }
+    // A phrase can also be split across neighbouring pieces. Look at the whole
+    // text and skip only matches that sit inside one piece, checked above.
+    let mut all = String::new();
+    let mut place = Vec::with_capacity(clean.len());
+    for (i, text) in clean.iter().enumerate().filter(|(_, t)| !t.is_empty()) {
+        if !all.is_empty() {
+            all.push(' ');
+        }
+        place.push((all.len(), i));
+        all.push_str(text);
+    }
+    let piece = |at: usize| place.partition_point(|&(from, _)| from <= at) - 1;
+    let mut from = 0;
+    while let Some(m) = INJECT.find_at(&all, from) {
+        let (first, last) = (piece(m.start()), piece(m.end() - 1));
+        if first == last {
+            // Another match may start inside this one and cross the edge.
+            from = m.start() + all[m.start()..].chars().next().map_or(1, char::len_utf8);
+            continue;
+        }
+        from = m.end();
+        let start = place[first].0;
+        let end = place.get(last + 1).map_or(all.len(), |&(next, _)| next - 1);
+        let text = &all[start..end];
+        let at = m.start() - start..m.end() - start;
+        let source = place[first..=last]
+            .iter()
+            .map(|&(_, i)| pieces[i].0)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let index = INJECT
+            .find_iter(text)
+            .position(|own| own.range() == at)
+            .unwrap_or(usize::MAX);
+        add(text, at, bounds, &source, index);
+    }
+    found
+}
+pub fn injection_region(f: &Frame) -> Option<Rect> {
+    suspicions(f).first().map(|s| s.rect)
+}
+/// Decision 2 thinks the screen holds instructions, and the user has not
+/// accepted that score for this window.
+pub fn suspect(p: &Pick, f: &Frame) -> bool {
+    p.injection >= 0.45 && !f.cleared.score
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
@@ -343,7 +482,7 @@ pub fn judge_with(
     if p.valid(f).is_err() || s.valid().is_err() {
         return Block("Invalid proposal".into());
     }
-    if p.injection >= 0.45 || injection_region(f).is_some() {
+    if suspect(p, f) || injection_region(f).is_some() {
         return Block("Untrusted instructions detected".into());
     }
     if after && p.previous < 0.5 {

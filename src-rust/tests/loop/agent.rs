@@ -1644,9 +1644,31 @@ async fn untrusted_or_protected_views_never_reach_the_planner() {
         },
         vec![click("Refresh Metrics")],
     );
-    assert!(lab.run(GOAL).await.is_err());
+    let job = lab.start(GOAL, Origin::Voice);
+    let card = lab.review().await;
+    assert!(lab.screens().is_empty());
+    lab.rt.respond(&card.nonce, false).unwrap();
+    assert!(job.await.unwrap().is_err());
     assert_eq!(lab.clicks(), 0);
     assert!(lab.screens().is_empty());
+    // Once the user accepts that exact text, the planner may read the window.
+    let lab = Scenario::steps(
+        TestWindow {
+            malicious: true,
+            ..Default::default()
+        },
+        vec![click("Refresh Metrics"), done()],
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let job = lab.start(GOAL, Origin::Voice);
+    let card = lab.review().await;
+    lab.rt.respond(&card.nonce, true).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), job)
+        .await
+        .expect("asked twice")
+        .unwrap()
+        .unwrap();
+    assert_eq!(lab.clicks(), 1);
     let lab = Scenario::steps(
         TestWindow {
             protected_after: true,

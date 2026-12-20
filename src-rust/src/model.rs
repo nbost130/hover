@@ -72,6 +72,9 @@ pub struct Target {
     pub rect: Rect,
     pub editable: bool,
     pub protected: bool,
+    /// The context was joined from nearby text that is also in `Frame::spans`.
+    #[serde(skip)]
+    pub nearby: bool,
 }
 impl Target {
     pub fn is_button_or_link(&self) -> bool {
@@ -97,6 +100,19 @@ pub struct XPage {
     pub text: Vec<String>,
     pub post_engagement: Vec<String>,
     pub draft: bool,
+}
+/// What the user has vouched for in one window during one task. A passage is
+/// the exact text an approval card showed, so new or edited text asks again.
+#[derive(Default, Clone, Debug)]
+pub struct Cleared {
+    pub passages: Vec<String>,
+    /// The same approvals as they read once secrets are masked. Used only on a
+    /// masked copy, so this wording can never clear a raw screen.
+    pub masked: Vec<String>,
+    /// This frame is a masked copy.
+    pub redacted: bool,
+    /// The user also accepted Decision 2's score, which names no text.
+    pub score: bool,
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -124,6 +140,9 @@ pub struct Frame {
     /// Set by the runtime only on an observed, same-window transition.
     #[serde(skip)]
     pub previous_click_removed: bool,
+    /// Set by the runtime only, from the user's own approvals.
+    #[serde(skip)]
+    pub cleared: Cleared,
 }
 impl Frame {
     pub fn index(&mut self) -> Result<()> {

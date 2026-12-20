@@ -356,7 +356,7 @@ impl Run<'_> {
             launch.pid == Some(pid),
             "Could not verify the post in the same browser. Stopped before reading another page."
         );
-        let start = Instant::now();
+        let mut start = Instant::now();
         let mut poll_ms: u64 = 70;
         let need_engagement = engagement_question(goal);
         // A confirmed launch already matched the document. Wait only if the
@@ -373,7 +373,22 @@ impl Run<'_> {
                     frame.window.pid == pid && (frame.window.id == 0 || frame.window.id == window),
                     "Focus changed. Post inspection stopped."
                 );
-                let view = self.check_agent_frame(self.engine.check_observation(frame, scan)?)?;
+                let mut frame = self.engine.check_observation(frame, scan)?;
+                if frame.window.id == 0 && guard::injection_region(&frame).is_some() {
+                    // This read does not name its window. An approval belongs to
+                    // one window, so find out which before asking.
+                    let dev = self.engine.device.clone();
+                    let front =
+                        tokio::task::spawn_blocking(move || dev.launch_info(Some(pid))).await??;
+                    ensure!(
+                        front.pid == pid && front.window != 0 && u64::from(front.window) == window,
+                        "Focus changed. Post inspection stopped."
+                    );
+                    frame.window.id = window;
+                }
+                let checking = Instant::now();
+                let view = self.check_agent_frame(frame).await?;
+                start += checking.elapsed();
                 ensure!(
                     view.x_page.url == url,
                     "The active tab changed. Post inspection stopped."

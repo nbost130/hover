@@ -1149,9 +1149,11 @@ function displayReview(card) {
   details.onclick = (e) => {
     if (e.isTrusted) expand(!context.classList.contains('expanded'))
   }
-  expand(!!card.details && /^(Type in |Drag )/.test(card.details))
+  const matched = /^Matched text\n/.test(card.details)
+  expand(!!card.details && (matched || /^(Type in |Drag )/.test(card.details)))
   $('#reason').textContent = plain(card.reason)
-  $('#risk-score').textContent = Math.round(card.probability * 100) + '% risk'
+  // A text match has no score, and "0% risk" would read as safe.
+  $('#risk-score').textContent = matched ? '' : Math.round(card.probability * 100) + '% risk'
   clearInterval(reviewTimer)
   function tick() {
     const remaining = Math.ceil((card.expires - Date.now()) / 1000)

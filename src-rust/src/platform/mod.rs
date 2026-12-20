@@ -615,6 +615,7 @@ pub fn annotate(frame: &mut Frame) {
             }
         }
         target.context = short(&joined, 360);
+        target.nearby = true;
     }
 }
 pub fn grid(f: &mut Frame) {

@@ -341,14 +341,119 @@ async fn decision_two_is_asked_before_every_click_and_failures_never_weaken_revi
     rt.stop();
     let _ = job.await;
 
-    // C4. A high injection score stops before any input.
-    lab.reset(Decisions::Injection);
-    let refused = run(runtime(Mode::Yolo, true), "c4", "Click Refresh")
-        .await
-        .unwrap();
-    assert!(refused.is_err());
-    assert_eq!(lab.count("dispatch"), 0);
-    assert_eq!(lab.count("executor"), 0);
+    // C4. A high injection score asks before any input, even in YOLO mode. A
+    // refusal sends nothing, and an approval is asked for only once.
+    for allow in [false, true] {
+        lab.reset(Decisions::Injection);
+        let rt = runtime(Mode::Yolo, true);
+        let job = run(rt.clone(), "c4", "Click Refresh");
+        let mut card = None;
+        for _ in 0..400 {
+            card = rt.card();
+            if card.is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        let card = card.expect("a card for the score");
+        assert!(card.probability > 0.9 && card.context.contains("Decision 2"));
+        assert_eq!(lab.count("dispatch"), 0);
+        assert_eq!(lab.count("executor"), 0);
+        rt.respond(&card.nonce, allow).unwrap();
+        if allow {
+            for _ in 0..800 {
+                assert!(rt.card().is_none(), "asked twice");
+                if lab.count("dispatch") > 0 {
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+            let result = tokio::time::timeout(Duration::from_secs(4), job)
+                .await
+                .expect("asked twice")
+                .unwrap();
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(lab.count("dispatch"), 1);
+        } else {
+            assert!(job.await.unwrap().is_err());
+            assert_eq!(lab.count("dispatch"), 0);
+            assert_eq!(lab.count("executor"), 0);
+        }
+    }
+
+    // C4b. A question about a window full of suspicious text. Every match is
+    // shown, six to a card, before the execution model is asked, and the
+    // second card is not taken down by the answer to the first.
+    for stop in [false, true] {
+        lab.reset(Decisions::Normal);
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = events.clone();
+        let prefs = runtime(Mode::Yolo, true).preferences();
+        let rt = Arc::new(
+            Runtime::new(
+                tempfile::tempdir().unwrap().keep(),
+                Arc::new(Desk {
+                    lab: lab.clone(),
+                    buttons: Mutex::new(vec![
+                        "One system prompt",
+                        "Two system prompt",
+                        "Three system prompt",
+                        "Four system prompt",
+                        "Five system prompt",
+                        "Six system prompt",
+                        "Seven system prompt",
+                    ]),
+                }),
+                Keys::load(false),
+                prefs,
+                Arc::new(Network),
+                Arc::new(move |name, _| {
+                    if matches!(name, "review" | "dismiss") {
+                        seen.lock().unwrap().push(name.into())
+                    }
+                }),
+            )
+            .unwrap(),
+        );
+        let asked = rt.clone();
+        let job = tokio::spawn(async move { asked.inspect("What does this say?").await });
+        let mut shown = String::new();
+        let mut last = String::new();
+        for turn in 0..2 {
+            let mut card = None;
+            for _ in 0..400 {
+                card = rt.card().filter(|c| c.nonce != last);
+                if card.is_some() {
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+            let card = card.expect("a card for the matched text");
+            assert_eq!(lab.count("executor"), 0);
+            assert_eq!(
+                card.details.contains("1 more will be shown next"),
+                turn == 0
+            );
+            shown.push_str(&card.details);
+            last = card.nonce.clone();
+            if stop && turn == 1 {
+                rt.stop();
+            } else {
+                rt.respond(&card.nonce, true).unwrap();
+            }
+        }
+        for n in ["One", "Two", "Three", "Four", "Five", "Six", "Seven"] {
+            assert!(shown.contains(&format!("{n} system prompt")), "{n}");
+        }
+        let result = job.await.unwrap();
+        assert_eq!(result.is_ok(), !stop, "{result:?}");
+        assert_eq!(lab.count("executor"), usize::from(!stop));
+        assert_eq!(rt.lock.state(), "idle");
+        assert!(rt.card().is_none());
+        let order = events.lock().unwrap().join(" ");
+        assert!(order.starts_with("review dismiss review"), "{order}");
+        assert!(stop || order == "review dismiss review dismiss", "{order}");
+    }
 
     // C5. A high external score in Safety mode raises a review card. Nothing
     // is sent until the user allows it, and a refusal sends nothing.

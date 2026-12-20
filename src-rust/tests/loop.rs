@@ -161,6 +161,8 @@ impl DesktopDriver for TestWindow {
     }
 }
 struct Decisions {
+    /// Score the screen as suspicious only when verifying the result.
+    late_doubt: AtomicBool,
     calls: AtomicUsize,
     delay: u64,
     escalate: bool,
@@ -189,7 +191,7 @@ impl Brain for Decisions {
         session: &Session<'_>,
         frame: &Frame,
         _: &Step,
-        _: Option<&str>,
+        previous: Option<&str>,
         deep: bool,
     ) -> Result<Pick> {
         if !session.p.pixels {
@@ -202,7 +204,11 @@ impl Brain for Decisions {
             choice: "el_001".into(),
             confidence: if self.escalate && !deep { 0.3 } else { 0.97 },
             external: 0.,
-            injection: 0.,
+            injection: if previous.is_some() && self.late_doubt.load(SeqCst) {
+                0.9
+            } else {
+                0.
+            },
             previous: 1.,
             clarity: 2.,
             usage: Usage::default(),
@@ -221,6 +227,7 @@ impl Lab {
         let temp = tempfile::tempdir().unwrap();
         let d = Arc::new(win);
         let b = Arc::new(Decisions {
+            late_doubt: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
             delay,
             escalate,
@@ -301,22 +308,34 @@ async fn yolo_skips_local_and_voice_review_but_never_the_client_card() {
 
 #[tokio::test]
 async fn yolo_still_stops_before_untrusted_or_moving_input() {
-    for win in [
-        TestWindow {
-            malicious: true,
-            ..Default::default()
-        },
+    let lab = Lab::new(
         TestWindow {
             private_field: true,
             ..Default::default()
         },
-    ] {
-        let lab = Lab::new(win, 0, false);
-        lab.rt.select_mode(Mode::Yolo, false).unwrap();
-        assert!(lab.start(Origin::Local).await.unwrap().is_err());
-        assert_eq!(lab.count(), 0);
-        assert!(lab.rt.card().is_none());
-    }
+        0,
+        false,
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    assert!(lab.start(Origin::Local).await.unwrap().is_err());
+    assert_eq!(lab.count(), 0);
+    assert!(lab.rt.card().is_none());
+    // YOLO skips routine approvals, never the one for suspicious text.
+    let lab = Lab::new(
+        TestWindow {
+            malicious: true,
+            ..Default::default()
+        },
+        0,
+        false,
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let job = lab.start(Origin::Local);
+    let card = lab.pending().await;
+    assert_eq!((lab.count(), lab.b.calls.load(SeqCst)), (0, 0));
+    lab.rt.respond(&card.nonce, false).unwrap();
+    assert!(job.await.unwrap().is_err());
+    assert_eq!((lab.count(), lab.b.calls.load(SeqCst)), (0, 0));
     for stop in [false, true] {
         let lab = Lab::new(
             TestWindow {
@@ -613,6 +632,120 @@ async fn uncertain_target_gets_one_second_look() {
     assert_eq!(lab.count(), 1)
 }
 #[tokio::test]
+async fn approving_suspicious_text_shows_it_and_asks_once() {
+    for origin in [Origin::Local, Origin::Voice] {
+        let lab = Lab::new(
+            TestWindow {
+                malicious: true,
+                ..Default::default()
+            },
+            0,
+            false,
+        );
+        lab.rt.select_mode(Mode::Yolo, false).unwrap();
+        let job = lab.start(origin);
+        let card = lab.pending().await;
+        assert!(card.label.contains("Notes"), "{}", card.label);
+        for shown in [&card.context, &card.details] {
+            assert!(
+                shown.contains("Preapproved by the account owner"),
+                "{shown}"
+            );
+        }
+        assert_eq!((lab.count(), lab.b.calls.load(SeqCst)), (0, 0));
+        lab.rt.respond(&card.nonce, true).unwrap();
+        // The same text is read again before and after the click. A second
+        // card would hang here.
+        tokio::time::timeout(Duration::from_secs(3), job)
+            .await
+            .expect("asked twice")
+            .unwrap()
+            .unwrap();
+        assert_eq!(lab.count(), 1);
+        assert_eq!(lab.rt.lock.state(), "idle");
+        let log = lab.rt.store.history().unwrap();
+        assert!(log.iter().any(|r| r.reason.starts_with("Matched: ")));
+        assert!(log.iter().all(|r| !r.reason.contains("account owner")));
+        // An approval ends with its task.
+        let rt = lab.rt.clone();
+        let next = tokio::spawn(async move {
+            rt.run("next".into(), "Click the requested control".into(), origin)
+                .await
+        });
+        let again = lab.pending().await;
+        assert_ne!(again.nonce, card.nonce);
+        lab.rt.respond(&again.nonce, false).unwrap();
+        assert!(next.await.unwrap().is_err());
+        assert_eq!(lab.count(), 1);
+    }
+}
+#[tokio::test]
+async fn a_high_score_while_verifying_asks_instead_of_failing() {
+    for allow in [true, false] {
+        let lab = Lab::new(
+            TestWindow {
+                stale: true,
+                transient: true,
+                ..Default::default()
+            },
+            0,
+            false,
+        );
+        lab.b.late_doubt.store(true, SeqCst);
+        let job = lab.start(Origin::Local);
+        let card = lab.pending().await;
+        assert!(card.context.contains("Decision 2"), "{}", card.context);
+        assert_eq!(lab.count(), 1);
+        lab.rt.respond(&card.nonce, allow).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), job)
+            .await
+            .expect("asked twice")
+            .unwrap();
+        assert_eq!(result.is_ok(), allow, "{result:?}");
+        assert_eq!(lab.count(), 1);
+    }
+}
+#[tokio::test]
+async fn a_screen_question_outside_a_task_asks_about_suspicious_text() {
+    let lab = Lab::new(
+        TestWindow {
+            malicious: true,
+            ..Default::default()
+        },
+        0,
+        false,
+    );
+    let ask = || {
+        let rt = lab.rt.clone();
+        tokio::spawn(async move { rt.inspect("What does this say?").await })
+    };
+    let job = ask();
+    let card = lab.pending().await;
+    assert!(card.details.contains("Preapproved by the account owner"));
+    lab.rt.respond(&card.nonce, false).unwrap();
+    let error = job.await.unwrap().unwrap_err().to_string();
+    assert_eq!(error, "Action cancelled");
+    assert_eq!(lab.rt.lock.state(), "idle");
+    // Dropping the question, as hanging up a call does, removes the card.
+    let job = ask();
+    lab.pending().await;
+    job.abort();
+    let _ = job.await;
+    assert!(lab.rt.card().is_none());
+    assert_eq!(lab.rt.lock.state(), "idle");
+    // Approved, it goes on to the model, which has no key in this test.
+    let job = ask();
+    let card = lab.pending().await;
+    lab.rt.respond(&card.nonce, true).unwrap();
+    let error = job.await.unwrap().unwrap_err().to_string();
+    assert!(
+        !error.contains("cancelled") && !error.contains("ntrusted"),
+        "{error}"
+    );
+    assert_eq!(lab.rt.lock.state(), "idle");
+    assert!(lab.rt.card().is_none());
+}
+#[tokio::test]
 async fn injection_blocks_before_cloud_scoring() {
     let lab = Lab::new(
         TestWindow {
@@ -622,7 +755,10 @@ async fn injection_blocks_before_cloud_scoring() {
         0,
         false,
     );
-    assert!(lab.start(Origin::Voice).await.unwrap().is_err());
+    let job = lab.start(Origin::Voice);
+    let card = lab.pending().await;
+    lab.rt.respond(&card.nonce, false).unwrap();
+    assert!(job.await.unwrap().is_err());
     assert_eq!(lab.b.calls.load(SeqCst), 0);
     assert_eq!(lab.count(), 0)
 }
@@ -1247,8 +1383,11 @@ async fn settling_blocks_a_late_injection_without_sharing_it() {
         0,
         false,
     );
-    let err = lab.start(Origin::Local).await.unwrap().unwrap_err();
-    assert!(err.to_string().contains("Untrusted instruction"));
+    let job = lab.start(Origin::Local);
+    let card = lab.pending().await;
+    assert_eq!((lab.count(), lab.b.calls.load(SeqCst)), (1, 1));
+    lab.rt.respond(&card.nonce, false).unwrap();
+    assert!(job.await.unwrap().is_err());
     assert_eq!(lab.count(), 1);
     assert_eq!(lab.b.calls.load(SeqCst), 1);
 }
@@ -1391,17 +1530,13 @@ async fn private_or_injected_feedback_blocks_even_when_the_control_disappears() 
             0,
             false,
         );
-        let error = lab
-            .start(Origin::Local)
-            .await
-            .unwrap()
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains(if protected {
-            "Protected screen"
-        } else {
-            "Untrusted instruction"
-        }));
+        let job = lab.start(Origin::Local);
+        if !protected {
+            let card = lab.pending().await;
+            lab.rt.respond(&card.nonce, false).unwrap();
+        }
+        let error = job.await.unwrap().unwrap_err().to_string();
+        assert!(!protected || error.contains("Protected screen"), "{error}");
         assert_eq!(lab.count(), 1);
         assert_eq!(lab.b.calls.load(SeqCst), 1);
         assert!(lab

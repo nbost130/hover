@@ -222,7 +222,8 @@ impl Run<'_> {
             }
         }
         if let Some(before) = origin_frame {
-            let latest = engine.observe(false).await?;
+            let mut latest = engine.observe(false).await?;
+            self.known(&mut latest);
             // A page that updates by itself never keeps the same content for
             // the length of an approval. The card named the destination and
             // you approved it, so after a review require the same source

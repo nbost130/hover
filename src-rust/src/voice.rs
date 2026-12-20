@@ -115,10 +115,17 @@ pub(crate) fn access_error(
             "desktop_target",
             "Which items should I close? Specify the tabs or windows you mean.",
         ))
-    } else if message.starts_with("I stopped before sharing an untrusted screen")
-        || message.starts_with("Stopped before sending the untrusted screen")
-        || message.starts_with("Untrusted screen instructions detected")
-    {
+    } else if message.starts_with("Approval timed out") {
+        Some((
+            "approval_expired",
+            "Hover showed an approval card, but nobody answered it within 45 seconds, so it stopped. Permissions are fine. Ask the user to try again and answer the card.",
+        ))
+    } else if message.starts_with("Action cancelled") {
+        Some((
+            "approval_declined",
+            "The user chose Cancel on Hover's approval card, so it stopped. Do not retry unless the user asks.",
+        ))
+    } else if message.starts_with("Untrusted instructions detected") {
         Some((
             "screen_blocked",
             "Permissions are fine. Hover's prompt-injection filter refused to read this window because some visible or hidden text resembles instructions to an AI. It can be a false alarm. Tell the user, suggest another window or page, and do not retry the same one.",
@@ -1061,14 +1068,9 @@ mod tests {
         );
         // The stop reasons raised by the engine, and the fixed text they map to.
         for (raw, code) in [
-            (
-                "I stopped before sharing an untrusted screen or taking another action.",
-                "screen_blocked",
-            ),
-            (
-                "Stopped before sending the untrusted screen to a model",
-                "screen_blocked",
-            ),
+            ("Untrusted instructions detected", "screen_blocked"),
+            ("Approval timed out", "approval_expired"),
+            ("Action cancelled", "approval_declined"),
             (
                 "The target moved or the screen changed. I discarded the action.",
                 "window_changed",

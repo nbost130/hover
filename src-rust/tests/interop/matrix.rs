@@ -90,10 +90,15 @@ async fn run_matrix(fixture: Fixture) {
                             rt.run(format!("case-{runs}"), goal.to_string(), origin)
                                 .await
                         });
-                        if mode == Mode::Drive
-                            && fixture != Fixture::Block
-                            && (fixture == Fixture::Review || origin == Origin::Mcp)
-                        {
+                        // Suspicious text asks in every mode that reads the
+                        // screen, before any model sees it.
+                        let asks = if fixture == Fixture::Block {
+                            mode != Mode::Background
+                        } else {
+                            mode == Mode::Drive
+                                && (fixture == Fixture::Review || origin == Origin::Mcp)
+                        };
+                        if asks {
                             let card = lab.pending().await;
                             assert_eq!(lab.count(), 0);
                             assert_eq!(card.req_id, format!("case-{runs}"));
@@ -153,7 +158,7 @@ async fn run_matrix(fixture: Fixture) {
         match fixture {
             Fixture::Routine => (160, 80, 480, 240),
             Fixture::Review => (0, 240, 480, 240),
-            Fixture::Block => (0, 0, 0, 960),
+            Fixture::Block => (0, 720, 0, 960),
         }
     );
     println!("Development fixture {fixture:?} runs={runs} dispatches={dispatches} gated={reviews} previews={previews} rejected={rejected}");
