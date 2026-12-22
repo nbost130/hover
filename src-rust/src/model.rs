@@ -292,7 +292,7 @@ impl Frame {
             feed_str(&mut h, &t.context);
             feed_str(&mut h, &t.state);
             feed_rect(&mut h, &t.rect);
-            h.update([t.editable as u8, t.protected as u8]);
+            h.update([t.editable as u8, t.protected as u8, t.borrowed as u8]);
         }
         h.update((self.spans.len() as u64).to_le_bytes());
         for s in &self.spans {

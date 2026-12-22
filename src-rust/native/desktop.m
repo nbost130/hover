@@ -1367,7 +1367,13 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             else if (unnamedRow && [role isEqual:@"AXStaticText"] && label.length && shown) {
                 // Aim at the name. The middle of a half-hidden row may be covered.
                 if (targets.count < 240)
-                    [targets addObject:@{@"role" : @"AXRow", @"label" : label, @"rect" : box(r), @"editable" : @NO}];
+                    [targets addObject:@{
+                        @"role" : @"AXRow",
+                        @"label" : label,
+                        @"rect" : box(r),
+                        @"editable" : @NO,
+                        @"borrowed" : @YES
+                    }];
                 unnamedRow = NO;
             }
             if (visible && toggles.count < 240 &&

@@ -1977,6 +1977,31 @@ fn a_name_is_not_shared_or_taken_across_another_switch() {
 }
 
 #[test]
+fn a_row_named_from_its_text_is_reviewed_and_borrowing_changes_the_identity() {
+    // The shape the Mac tree reader sends for a row.
+    let row: Target = serde_json::from_value(serde_json::json!({
+        "role": "AXRow", "label": "Search", "editable": false, "borrowed": true,
+        "rect": {"x": 18.0, "y": 25.0, "w": 100.0, "h": 25.0},
+    }))
+    .unwrap();
+    let mut f = frame("Search");
+    f.targets[0] = Target {
+        id: f.targets[0].id.clone(),
+        ..row
+    };
+    let step = Step::new("Click Search");
+    assert!(matches!(
+        judge(&f, &step, &pick(), Mode::Drive, Origin::Local, false),
+        Verdict::Confirm(_)
+    ));
+    // A control that gave itself the name and now borrows it is not the same
+    // screen, so an earlier verdict cannot be reused.
+    let borrowed = f.identity();
+    f.targets[0].borrowed = false;
+    assert_ne!(f.identity(), borrowed);
+}
+
+#[test]
 fn a_name_from_nearby_text_never_skips_review() {
     let mut f = switch("Search", "off");
     let step = Step::new("Click Search");

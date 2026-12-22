@@ -167,11 +167,25 @@ static void checkStates(void) {
     accessibilityGranted = false;
 }
 
+// A row named from its text says so, or it could skip review.
+static void checkRows(void) {
+    accessibilityGranted = true;
+    CGRect row = CGRectMake(10, 40, 400, 20), text = CGRectMake(20, 40, 80, 20);
+    NSDictionary *tree = readTree(@[
+        element(@"AXRow", row, @{@"AXChildren": @[element(@"AXStaticText", text, @{@"AXValue": @"Search"})]})
+    ]);
+    NSDictionary *found = [tree[@"targets"] firstObject];
+    assert([found[@"role"] isEqual:@"AXRow"] && [found[@"label"] isEqual:@"Search"]);
+    assert([found[@"borrowed"] boolValue]);
+    accessibilityGranted = false;
+}
+
 int main(void) {
     @autoreleasepool {
         checkWindows();
         alarm(8);
         checkStates();
+        checkRows();
         pid_t target = getpid() + 1, other = getpid() + 2;
         assert(floatingPanelNeedsProof(NSFloatingWindowLevel, other, target));
         assert(!floatingPanelNeedsProof(NSNormalWindowLevel, other, target));
