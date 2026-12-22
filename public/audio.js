@@ -103,7 +103,7 @@ export class Conversation {
             return
           }
           // A fallback may be a room mic. Never transmit until the user opts in.
-          this.muted = muted = true
+          this.muted = true
           mutedStatus = 'Muted · default mic'
           this.update('Saved microphone missing. Default mic muted.')
         }
@@ -113,7 +113,7 @@ export class Conversation {
         return
       }
       this.media = media
-      if (muted) media?.getAudioTracks().forEach((track) => { track.enabled = false })
+      if (this.muted) media?.getAudioTracks().forEach((track) => { track.enabled = false })
       media?.getAudioTracks?.()[0]?.addEventListener(
         'ended',
         () => {
@@ -190,8 +190,14 @@ export class Conversation {
         this.monitorReply(room, epoch, context)
         await participant.publishTrack(input, { source: 'microphone' })
         if (epoch !== this.epoch) return
-        await session.setMicMuted(this.muted)
-        if (epoch !== this.epoch) return
+        // A mute pressed while this is pending must be sent again, because the
+        // SDK's unmute re-enables the track.
+        let sent
+        do {
+          sent = this.muted
+          await session.setMicMuted(sent)
+          if (epoch !== this.epoch) return
+        } while (sent !== this.muted)
         this.meter = setInterval(() => {
           this.level = Math.max(this.inputLevel?.() || 0, Math.min(1, session.getInputVolume() * 4))
           this.outputLevel = Math.max(this.outputLevelRead?.() || 0, Math.min(1, session.getOutputVolume() * 4))
@@ -250,7 +256,7 @@ export class Conversation {
         await joining
         if (epoch === this.epoch) {
           stream.connect()
-          if (muted) {
+          if (this.muted) {
             clearTimeout(this.setupTimer)
             this.ready = true
             this.update(mutedStatus)
@@ -261,7 +267,7 @@ export class Conversation {
       if (epoch === this.epoch) {
         clearTimeout(this.setupTimer)
         this.ready = true
-        this.update(muted ? mutedStatus : 'Listening')
+        this.update(this.muted ? mutedStatus : 'Listening')
       }
     } catch (error) {
       if (epoch === this.epoch) {
@@ -519,8 +525,25 @@ export class Conversation {
     if (this.interrupt() || this.muted) return
     this.toggleMute().catch(() => {})
   }
+  // Setup is not ready for a remote mute, so cut the local mic now and let
+  // start() finish muted. Only a ready call can unmute.
+  muteDuringSetup() {
+    if (this.muted) return
+    this.muted = true
+    const raw = this.direct?.raw?.getAudioTracks()[0]
+    if (raw) raw.enabled = false
+    this.direct?.leveler?.port.postMessage(null)
+    for (const track of this.media?.getAudioTracks?.() || []) track.enabled = false
+    // A joined Gemini call turns ready on a mic frame, and muted ones are dropped.
+    if (this.stream?.connected) {
+      clearTimeout(this.setupTimer)
+      this.ready = true
+    }
+    this.update('Muted')
+  }
   async toggleMute() {
-    if (!this.open || !this.ready) return
+    if (!this.open) return
+    if (!this.ready) return this.muteDuringSetup()
     if (this.changingMute) return
     const epoch = this.epoch
     this.changingMute = true
