@@ -158,6 +158,12 @@ impl std::fmt::Display for Moved {
     }
 }
 impl std::error::Error for Moved {}
+/// Nothing could be read once the input had gone out.
+struct Unread {
+    /// The window that was asked to close is gone.
+    closed: bool,
+    why: String,
+}
 pub(super) fn excluded_view(error: &anyhow::Error) -> bool {
     matches!(
         error.to_string().as_str(),
@@ -222,6 +228,9 @@ pub(super) fn action_key(f: &Frame, action: &Action) -> String {
         },
         &action.target.label,
         &action.target.role,
+        // "Edit" on one row is not "Edit" on the next. A send or delete is the
+        // same wherever its button has got to.
+        (!commits).then_some(action.target.rect),
         // Return sends whatever was typed.
         if presses_return(action) {
             f.field_digest.as_str()
@@ -418,6 +427,8 @@ impl Run<'_> {
         let mut count = start.count;
         let mut last_verified = start.last_verified;
         let mut moved = 0;
+        // The last step closed its window, so there may be nothing to read.
+        let mut closed = false;
         // A window where something was sent and the result is still unknown.
         let mut unresolved = None::<Unresolved>;
         // The window whose search box was typed in last.
@@ -488,7 +499,9 @@ impl Run<'_> {
             self.step = count + 1;
             let mut stuck = lost > 0 && c.p.stuck_pixels;
             let mut observed = 'read: {
-                if turn == 1 && navigation_first {
+                if turn == 1 && navigation_first
+                    || closed && self.engine.observe(false).await.is_err()
+                {
                     None
                 } else if let Some(prev) = cached_after.take().filter(|_| !stuck) {
                     Some(prev)
@@ -560,6 +573,7 @@ impl Run<'_> {
                 c
             };
             if let Some(f) = &observed {
+                closed = false;
                 let front = (f.window.pid, f.window.id);
                 expected = Some(front);
                 if apps.is_empty() && launches.is_empty() {
@@ -878,7 +892,7 @@ impl Run<'_> {
                     if waits > 1 {
                         lost += 1;
                     }
-                    ensure!(waits<=if count>0 {6}else{2} && observed.is_some(),"The page didn’t settle. I stopped without opening another browser or resending input.");
+                    ensure!(waits<=if count>0 {6}else{2} && (observed.is_some() || closed),"The page didn’t settle. I stopped without opening another browser or resending input.");
                     self.log(
                         "observed",
                         "Waiting for the window",
@@ -1156,11 +1170,13 @@ impl Run<'_> {
             let repeats = !matches!(action.gesture, Gesture::Scroll { .. })
                 && actions.get(&key).is_some_and(|all| {
                     let Some(last) = all.last() else { return false };
-                    if !last.worked {
-                        return true;
-                    }
+                    // Down, Tab or "Next" again is fine once the screen has
+                    // moved on, whether or not the last one could be confirmed.
                     if !commits {
                         return last.screen == now.screen;
+                    }
+                    if !last.worked {
+                        return true;
                     }
                     // The screen always changes after a send or a delete, so
                     // that proves nothing. Accept the answer to "Are you
@@ -1224,7 +1240,8 @@ impl Run<'_> {
                     history.push("The window changed before the last choice was sent, so nothing was sent. Choose again from this window.".into());
                     continue;
                 }
-                Err(error) if nothing_sent(&error) => another_way!(error),
+                // Moving every time is a reason to try something else.
+                Err(error) if nothing_sent(&error) || error.is::<Moved>() => another_way!(error),
                 Err(error) => match error.downcast_ref::<platform::Partial>() {
                     // Only the click that focuses the field went out. Clicking
                     // a text field again is harmless.
@@ -1269,9 +1286,43 @@ impl Run<'_> {
             if let Some(preview) = result {
                 return Ok(preview);
             }
-            let (verified_change, after_frame) = self
+            let (verified_change, after_frame) = match self
                 .verify_agent_action(c, &mut f, &action, &pick, commits)
-                .await?;
+                .await?
+            {
+                Ok(seen) => seen,
+                // Whether anything else is needed is for the planner to say.
+                Err(Unread { closed: true, .. }) => {
+                    history.push(format!(
+                        "Sent once: {}. It closed, and no window is in front now.",
+                        c.k.redactor.display(&action.label())
+                    ));
+                    actions.entry(key).or_default().push(Sent {
+                        worked: true,
+                        ..now
+                    });
+                    failures.clear();
+                    moved = 0;
+                    closed = true;
+                    last_verified = true;
+                    expected = None;
+                    count += 1;
+                    waits = 0;
+                    continue;
+                }
+                // The input went out, so this is not a failed task.
+                Err(Unread { why, .. }) => {
+                    return Ok(json!({
+                        "answer": format!(
+                            "I sent “{}” once, then couldn’t read the screen ({}), so I can’t confirm the result. I sent nothing after it.",
+                            c.k.redactor.display(&action.label()),
+                            c.k.redactor.display(&why)
+                        ),
+                        "steps": count + 1,
+                        "verified": false
+                    }));
+                }
+            };
             last_verified = verified_change;
             // An explicit single click needs no generated closing turn once
             // the normal verification loop has seen the control change.
@@ -1311,6 +1362,7 @@ impl Run<'_> {
                 item = Some(format!("moved {turn}"));
             }
             failures.clear();
+            moved = 0;
             looked_up = (types && guard::looks_up(&action.target)).then_some(here);
             let landed = (after_frame.window.pid, after_frame.window.id);
             if commits {
@@ -1689,7 +1741,7 @@ impl Run<'_> {
         action: &Action,
         pick: &Pick,
         commits: bool,
-    ) -> Result<(bool, Frame)> {
+    ) -> Result<std::result::Result<(bool, Frame), Unread>> {
         let start = Instant::now();
         let original = guard::calm(before);
         let mut last = None;
@@ -1704,17 +1756,50 @@ impl Run<'_> {
         let asked_before = before.clone();
         let question = |after: &Frame| can_ask && guard::asked(&asked_before, after);
         let label = c.k.redactor.display(&action.label());
+        let closes = matches!(&action.gesture, Gesture::Shortcut { key }
+            if matches!(key.as_str(), "quit_app" | "close_window" | "close_tab"));
+        // Why the latest read failed, if it did.
+        let mut unread = None;
         for ms in [50, 140, 290, 510, 850, 1350, 2100] {
             tokio::time::sleep(Duration::from_millis(ms).saturating_sub(start.elapsed())).await;
-            let after = self.agent_observation(false, None).await?;
+            let read = match self.agent_read(false, None).await {
+                Ok(f) if f.restricted || guard::private_window(&f.window) => {
+                    Err(anyhow::anyhow!("Protected window excluded"))
+                }
+                read => read,
+            };
+            let after = match read {
+                Ok(frame) => self.check_agent_frame(frame).await?,
+                Err(error) => {
+                    // A stop is still final.
+                    self.ready().await?;
+                    let why = error.to_string();
+                    if closes && self.engine.device.window_open(&before.window) == Some(false) {
+                        before.clocks.feedback = elapsed(start);
+                        self.log(
+                            "verified",
+                            &label,
+                            "It closed",
+                            Some(before),
+                            Some(pick),
+                            Some(action.target.rect),
+                        )?;
+                        self.record_action(action, "It closed", &c.k.redactor);
+                        return Ok(Err(Unread { closed: true, why }));
+                    }
+                    unread = Some(why);
+                    last = None;
+                    held = None;
+                    continue;
+                }
+            };
+            unread = None;
             let front = (after.window.pid, after.window.id);
             if front != (before.window.pid, before.window.id) {
                 // Opening or closing a window is often the point of a step. Once
                 // the same one stays in front, it is the result.
                 if elsewhere == Some(front) {
                     before.clocks.feedback = elapsed(start);
-                    let closes = matches!(&action.gesture, Gesture::Shortcut { key }
-                        if matches!(key.as_str(), "quit_app" | "close_window" | "close_tab"));
                     let same_app = after.window.pid == before.window.pid;
                     let worked = if closes {
                         // Something else in front does not prove it closed.
@@ -1733,7 +1818,7 @@ impl Run<'_> {
                         Some(pick),
                         Some(action.target.rect),
                     )?;
-                    return Ok((worked, after));
+                    return Ok(Ok((worked, after)));
                 }
                 elsewhere = Some(front);
                 last = None;
@@ -1743,7 +1828,10 @@ impl Run<'_> {
             }
             elsewhere = None;
             let identity = guard::calm(&after);
-            if after.source.contains("(partial)") || identity == original {
+            // A partial read can show that something is there, never that it
+            // has gone.
+            let partial = after.source.contains("(partial)");
+            if identity == original {
                 last = None;
                 held = None;
                 latest = Some((false, after));
@@ -1754,16 +1842,24 @@ impl Run<'_> {
             let switched = clicked
                 .then(|| guard::switched(before, &after, &action.target))
                 .flatten();
-            let removed = clicked && guard::removed(before, &after, &action.target);
+            let removed = clicked && !partial && guard::removed(before, &after, &action.target);
             let typed = matches!(action.gesture, Gesture::Type { submit: false, .. })
                 && !after.field_digest.is_empty()
-                && after.field_digest != before.field_digest;
+                && after.field_digest != before.field_digest
+                // The digest also changes when the field was simply not read.
+                && (!partial
+                    || after
+                        .targets
+                        .iter()
+                        .any(|t| t.editable && t.rect == action.target.rect));
             let posted = sent.as_ref().is_some_and(|text| {
                 after.field_digest == before.field_digest
                     && shown(&after, text, action.target.rect)
                         > shown(before, text, action.target.rect)
             });
-            let outcome = if question(&after) {
+            // Against a partial first read, an old button can look new.
+            let asks = !(partial && before.source.contains("(partial)")) && question(&after);
+            let outcome = if asks {
                 Some("It asks to confirm")
             } else if let Some(state) = &switched {
                 Some(state.as_str())
@@ -1778,6 +1874,13 @@ impl Run<'_> {
             } else {
                 None
             };
+            // Nothing seen yet. Keep looking for as long as the reads allow.
+            if partial && outcome.is_none() {
+                last = None;
+                held = None;
+                latest = Some((false, after));
+                continue;
+            }
             // A transient empty page or a field that reverts on validation
             // must not authorize the next input. Require a stable observation.
             // In a window that never stops changing, the same result has to
@@ -1809,12 +1912,23 @@ impl Run<'_> {
                 if let Some(what) = outcome {
                     self.record_action(action, what, &c.k.redactor);
                 }
-                return Ok((outcome.is_some(), after));
+                return Ok(Ok((outcome.is_some(), after)));
             }
             last = Some(identity);
             latest = Some((true, after));
         }
         before.clocks.feedback = elapsed(start);
+        if let Some(why) = unread {
+            self.log(
+                "unverified",
+                &label,
+                "The window could not be read. Will not retry.",
+                Some(before),
+                Some(pick),
+                Some(action.target.rect),
+            )?;
+            return Ok(Err(Unread { closed: false, why }));
+        }
         let (changed, after) = latest.context("The window could not be read after the input")?;
         self.log(
             "unverified",
@@ -1830,11 +1944,7 @@ impl Run<'_> {
         )?;
         // Never repeated, but not the end either. The next look at the window
         // decides whether it worked or what else to try.
-        ensure!(
-            !after.source.contains("(partial)"),
-            "Input sent once. I couldn’t confirm a change and won’t repeat it."
-        );
-        Ok((false, after))
+        Ok(Ok((false, after)))
     }
 }
 

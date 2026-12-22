@@ -33,6 +33,8 @@ struct Device {
     /// Models a page that updates by itself: every read has different text.
     live: bool,
     partial_first: bool,
+    /// Models a window too large to ever read in full.
+    partial: bool,
     protected_after_launch: bool,
     /// Models a conversation that keeps updating. A sent message shows up in
     /// it, or nothing tells whether it was sent.
@@ -49,6 +51,14 @@ struct Device {
     intrudes: bool,
     /// Models a settings switch that keeps its name and place when used.
     switch: bool,
+    /// Models a list that moves on by one with each input, under a "Next"
+    /// button that keeps its name and place.
+    pages: bool,
+    /// Models two rows, each with its own "Edit" button, that show nothing.
+    rows: bool,
+    /// Models the only window closing with the first input, which leaves
+    /// nothing in front to read.
+    closes: bool,
     /// Models the text field losing the focus, before or after some typing.
     interrupted: Mutex<Option<bool>>,
     /// Models the control sliding to a new place from this read onward.
@@ -122,7 +132,14 @@ impl DesktopDriver for Device {
             ..Default::default()
         })
     }
+    fn window_open(&self, _: &WindowInfo) -> Option<bool> {
+        self.closes.then(|| self.window.writes.load(SeqCst) == 0)
+    }
     fn observe(&self, pixels: bool) -> Result<Frame> {
+        ensure!(
+            !self.closes || self.window.writes.load(SeqCst) == 0,
+            "Focus a desktop window first"
+        );
         let read = self.observations.fetch_add(1, SeqCst) + 1;
         if !self.destinations.lock().unwrap().is_empty()
             && self
@@ -139,7 +156,7 @@ impl DesktopDriver for Device {
         if self.protected_after_launch && self.destinations.lock().unwrap().len() == 1 {
             f.restricted = true;
         }
-        if self.partial_first && read == 1 {
+        if self.partial || (self.partial_first && read == 1) {
             f.source.push_str(" (partial)");
         }
         if self.new_tab.is_some() {
@@ -282,6 +299,32 @@ impl DesktopDriver for Device {
                 },
                 ..Default::default()
             }];
+        }
+        if self.pages || self.rows {
+            let button = |name: &str, y| Target {
+                label: name.into(),
+                role: "AXButton".into(),
+                rect: Rect {
+                    x: 100.,
+                    y,
+                    w: 80.,
+                    h: 30.,
+                },
+                ..Default::default()
+            };
+            f.targets = if self.rows {
+                vec![button("Edit", 100.), button("Edit", 300.)]
+            } else {
+                f.spans.push(Span {
+                    text: format!("Entry {sent}"),
+                    ..Default::default()
+                });
+                let mut next = button("Next", 500.);
+                if self.window.moved.load(SeqCst) {
+                    next.rect.x = 300.;
+                }
+                vec![next]
+            };
         }
         if self.intrudes && sent > 0 {
             f.window.pid = 77;
@@ -546,6 +589,8 @@ struct Script {
     prior: Mutex<Vec<(String, PlanningContext)>>,
     routing: Mutex<Vec<PlanningContext>>,
     route_views: Mutex<Vec<String>>,
+    /// Runs while the planner is choosing, after it was given the window.
+    meanwhile: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 #[async_trait]
 impl Brain for Script {
@@ -641,6 +686,9 @@ impl Brain for Script {
             assert_eq!(told, !f.jpeg.is_empty());
         }
         screens.push(frame.is_some());
+        if let Some(happens) = self.meanwhile.lock().unwrap().as_mut() {
+            happens();
+        }
         self.queue
             .lock()
             .unwrap()
@@ -680,6 +728,7 @@ impl Scenario {
             prior: Mutex::new(vec![]),
             routing: Mutex::new(vec![]),
             route_views: Mutex::new(vec![]),
+            meanwhile: Mutex::new(None),
         });
         let rt = Arc::new(
             Runtime::new(
@@ -2503,17 +2552,21 @@ async fn planner_cannot_open_twice_or_send_a_second_identical_input() {
         .unwrap_err();
     assert!(e.to_string().contains("twice"));
     assert_eq!(lab.launches(), 1);
-    let lab = Scenario::steps(
-        TestWindow {
-            stale: true,
-            transient: true,
-            ..Default::default()
-        },
-        repeat(|| click("Refresh Metrics")),
-    );
-    let e = lab.run(GOAL).await.unwrap_err();
-    assert!(e.to_string().contains("repeating"), "{e}");
-    assert_eq!(lab.clicks(), 1);
+    // With the screen as it was, the click goes out once. A "Working" line
+    // that appeared after it allows one more, and no others.
+    for (transient, clicks) in [(false, 1), (true, 2)] {
+        let lab = Scenario::steps(
+            TestWindow {
+                stale: true,
+                transient,
+                ..Default::default()
+            },
+            (0..5).map(|_| click("Refresh Metrics")).collect(),
+        );
+        let e = lab.run(GOAL).await.unwrap_err();
+        assert!(e.to_string().contains("repeating"), "{e}");
+        assert_eq!(lab.clicks(), clicks);
+    }
 }
 #[tokio::test]
 async fn planner_needs_real_evidence_before_reporting_success() {
@@ -2592,12 +2645,10 @@ async fn untrusted_or_protected_views_never_reach_the_planner() {
         },
         vec![click("Refresh Metrics"), done()],
     );
-    assert!(lab
-        .run(GOAL)
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("Protected"));
+    // The click went out, so this is unconfirmed rather than failed.
+    let v = lab.run(GOAL).await.unwrap();
+    assert!(v["answer"].as_str().unwrap().contains("Protected"), "{v}");
+    assert_eq!(v["verified"], false);
     assert_eq!(lab.clicks(), 1);
     assert_eq!(lab.screens(), [true]);
 }
@@ -3260,4 +3311,169 @@ async fn a_window_still_opening_is_read_again_but_never_forever() {
         assert_eq!(lab.launches(), 1);
         assert_eq!(lab.clicks(), usize::from(finishes));
     }
+}
+
+#[tokio::test]
+async fn a_window_that_is_partial_on_every_read_can_still_be_used() {
+    // A switch that changed, or a message now shown, is there to be seen.
+    let switch = Device {
+        partial: true,
+        switch: true,
+        ..Default::default()
+    };
+    let chat = Device {
+        partial: true,
+        chat: Some(true),
+        ..Default::default()
+    };
+    for (device, next, goal) in [
+        (switch, click("Claude"), "Turn on Claude in this window"),
+        (chat, reply(true), "Reply to Dana in this window"),
+    ] {
+        let lab = yolo(device, vec![next, done()]);
+        let v = lab.run(goal).await.unwrap();
+        assert_eq!((lab.clicks(), &v["verified"]), (1, &json!(true)), "{goal}");
+    }
+    // The control may only have been missed, so its absence proves nothing.
+    // The task still carries on, and says the result is unconfirmed.
+    let lab = yolo(
+        Device {
+            partial: true,
+            ..Default::default()
+        },
+        vec![click("Refresh Metrics"), done()],
+    );
+    let v = lab.run(GOAL).await.unwrap();
+    assert_eq!((lab.clicks(), &v["verified"]), (1, &json!(false)));
+    assert_eq!(lab.screens().len(), 2);
+}
+
+#[tokio::test]
+async fn an_ordinary_step_can_be_repeated_once_the_screen_has_moved_on() {
+    let down = || AgentMove::Hotkey {
+        key: "down".into(),
+        reason: String::new(),
+    };
+    let lab = yolo(
+        Device {
+            pages: true,
+            ..Default::default()
+        },
+        vec![down(), down(), click("Next"), click("Next"), done()],
+    );
+    lab.run("Show me the entry four further on").await.unwrap();
+    assert_eq!(lab.clicks(), 4);
+}
+
+#[tokio::test]
+async fn the_same_name_on_another_row_is_another_control() {
+    let edit = |id: &str, row: &str| AgentMove::Click {
+        goal: format!("Click Edit on the {row} row"),
+        target: Some(id.into()),
+        double: false,
+        reason: String::new(),
+    };
+    // Nothing on screen changes, so only the row tells the two apart. The
+    // second row is still not pressed twice.
+    let lab = yolo(
+        Device {
+            rows: true,
+            ..Default::default()
+        },
+        vec![
+            edit("el_001", "first"),
+            edit("el_002", "second"),
+            edit("el_002", "second"),
+            done(),
+        ],
+    );
+    lab.run("Edit both rows in this window").await.unwrap();
+    assert_eq!(lab.clicks(), 2);
+}
+
+#[tokio::test]
+async fn closing_the_last_window_is_a_success_not_a_read_error() {
+    let quit = || AgentMove::Hotkey {
+        key: "quit_app".into(),
+        reason: String::new(),
+    };
+    // Waiting for a window that is not coming must not fail the task either.
+    for next in [vec![quit(), done()], vec![quit(), wait(150), done()]] {
+        let lab = yolo(
+            Device {
+                closes: true,
+                ..Default::default()
+            },
+            next,
+        );
+        let v = lab.run("Quit Notes").await.unwrap();
+        assert_eq!((lab.clicks(), &v["verified"]), (1, &json!(true)), "{v}");
+        assert!(!lab.screens().last().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn a_window_that_cannot_be_read_after_an_input_leaves_it_unconfirmed() {
+    let gone = Device {
+        closes: true,
+        ..Default::default()
+    };
+    let protected = Device {
+        window: TestWindow {
+            protected_after: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // A click was not asked to close anything, so this proves nothing.
+    for (device, why) in [
+        (gone, "Focus a desktop window first"),
+        (protected, "Protected window excluded"),
+    ] {
+        let lab = yolo(device, vec![click("Refresh Metrics")]);
+        let v = lab.run(GOAL).await.unwrap();
+        assert_eq!((lab.clicks(), &v["verified"]), (1, &json!(false)), "{v}");
+        let answer = v["answer"].as_str().unwrap();
+        assert!(answer.contains(why), "{answer}");
+        // The planner is not asked about a window it may not see.
+        assert_eq!(lab.screens(), [true]);
+    }
+}
+
+#[tokio::test]
+async fn a_window_that_moves_now_and_then_does_not_use_up_the_task() {
+    const GOAL: &str = "Show me the entry four further on";
+    let next = |moving: Vec<usize>, turns: usize| {
+        let lab = yolo(
+            Device {
+                pages: true,
+                ..Default::default()
+            },
+            (0..turns).map(|_| click("Next")).chain([done()]).collect(),
+        );
+        let (d, mut turn) = (lab.d.clone(), 0);
+        *lab.plan.meanwhile.lock().unwrap() = Some(Box::new(move || {
+            turn += 1;
+            if moving.contains(&turn) {
+                d.window.moved.fetch_xor(true, SeqCst);
+            }
+        }));
+        lab
+    };
+    // The planner turns during which the window moves, and the clicks around.
+    for (moving, clicks) in [
+        // Four harmless moves, each followed by a step that was sent.
+        (vec![1, 3, 5, 7], 4),
+        // Four in a row, then it holds still.
+        (vec![1, 2, 3, 4], 1),
+    ] {
+        let lab = next(moving.clone(), moving.len() + clicks);
+        lab.run(GOAL).await.unwrap();
+        assert_eq!(lab.clicks(), clicks, "{moving:?}");
+    }
+    // A window that never holds still is still given up on.
+    let lab = next((1..=12).collect(), 12);
+    let e = lab.run(GOAL).await.unwrap_err().to_string();
+    assert!(e.contains("target moved"), "{e}");
+    assert_eq!(lab.clicks(), 0);
 }
