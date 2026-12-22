@@ -177,6 +177,28 @@ static void checkRows(void) {
     NSDictionary *found = [tree[@"targets"] firstObject];
     assert([found[@"role"] isEqual:@"AXRow"] && [found[@"label"] isEqual:@"Search"]);
     assert([found[@"borrowed"] boolValue]);
+
+    // Text inside a button is not where to click the row.
+    NSDictionary *button = element(@"AXButton", text, @{
+        @"AXTitle": @"Remove",
+        @"AXChildren": @[element(@"AXGroup", text, @{
+            @"AXChildren": @[element(@"AXStaticText", text, @{@"AXValue": @"Inside"})]})]
+    });
+    CGRect after = CGRectMake(120, 40, 80, 20);
+    tree = readTree(@[element(@"AXRow", row, @{@"AXChildren": @[
+        button, element(@"AXStaticText", after, @{@"AXValue": @"Outside"})]})]);
+    assert(([[tree[@"targets"] valueForKey:@"label"] isEqual:@[ @"Remove", @"Outside" ]]));
+
+    // Rows never push a control with its own name past the limit.
+    NSMutableArray *many = [NSMutableArray array];
+    for (int i = 0; i < 10; i++)
+        [many addObject:element(@"AXRow", row, @{@"AXChildren": @[
+            element(@"AXStaticText", text, @{@"AXValue": @"Row"})]})];
+    for (int i = 0; i < 240; i++) [many addObject:element(@"AXButton", text, @{@"AXTitle": @"Go"})];
+    tree = readTree(many);
+    NSArray *labels = [tree[@"targets"] valueForKey:@"label"];
+    assert(labels.count == 240 && ![labels containsObject:@"Row"] && [tree[@"partial"] boolValue]);
+
     accessibilityGranted = false;
 }
 

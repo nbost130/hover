@@ -1220,7 +1220,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
         }
         if (!win)
             return NULL;
-        static NSSet *controls, *fields, *skipChildren, *containerRoles, *stateful;
+        static NSSet *controls, *fields, *skipChildren, *containerRoles, *stateful, *pressable;
         static dispatch_once_t setsOnce;
         dispatch_once(&setsOnce, ^{
             controls = [NSSet setWithArray:@[
@@ -1230,6 +1230,11 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             ]];
             fields = [NSSet setWithArray:@[ @"AXComboBox", @"AXTextField", @"AXTextArea", @"AXSearchField" ]];
             stateful = [NSSet setWithArray:@[ @"AXCheckBox", @"AXSwitch", @"AXRadioButton" ]];
+            // Controls that act when text inside them is clicked. A row or cell
+            // only holds its contents.
+            NSMutableSet *acting = [controls mutableCopy];
+            [acting minusSet:[NSSet setWithArray:@[ @"AXCell", @"AXRow" ]]];
+            pressable = [acting copy];
             skipChildren = [NSSet setWithArray:@[
                 @"AXMenuBar", @"AXMenu", @"AXScrollBar", @"AXSplitter", @"AXGrowArea",
                 @"AXRuler", @"AXMatte", @"AXStaticText", @"AXImage"
@@ -1252,8 +1257,10 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
         int count = 0;
         BOOL secure = NO;
         BOOL changed = NO;
-        // Each queued element's parent and nearest scroll area, kept beside the stack.
-        NSMutableArray *homes = [NSMutableArray arrayWithObject:@[ @0, @0 ]];
+        // Each queued element's parent, nearest scroll area and whether it is inside
+        // a control, kept beside the stack.
+        NSMutableArray *homes = [NSMutableArray arrayWithObject:@[ @0, @0, @NO ]];
+        NSMutableArray *rows = [NSMutableArray new];
         // The part of the window the current list or page is shown in.
         CGRect clip = bounds;
         NSMutableArray *clips = [NSMutableArray new];
@@ -1365,10 +1372,11 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                 rowDepth = stack.count;
             } else if (stack.count < rowDepth)
                 unnamedRow = NO;
-            else if (unnamedRow && [role isEqual:@"AXStaticText"] && label.length && shown) {
+            else if (unnamedRow && [role isEqual:@"AXStaticText"] && label.length && shown &&
+                     ![home[2] boolValue]) {
                 // Aim at the name. The middle of a half-hidden row may be covered.
-                if (targets.count < 240)
-                    [targets addObject:@{
+                if (rows.count < 240)
+                    [rows addObject:@{
                         @"role" : @"AXRow",
                         @"label" : label,
                         @"rect" : box(r),
@@ -1418,7 +1426,9 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                                           ![containerRoles containsObject:role] &&
                                           !CGRectIntersectsRect(cullBounds, r);
                 if (!offscreenLeafGroup) {
-                    NSArray *inner = @[ @(count), [role isEqual:@"AXScrollArea"] ? @(count) : home[1] ];
+                    BOOL inside = [home[2] boolValue] || [pressable containsObject:role];
+                    NSArray *inner =
+                        @[ @(count), [role isEqual:@"AXScrollArea"] ? @(count) : home[1], @(inside) ];
                     for (id child in [v[8] reverseObjectEnumerator]) {
                         if (stack.count < 2200) {
                             [stack addObject:child];
@@ -1428,6 +1438,11 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                 }
             }
         }
+        // Rows named from their text go after every control with a name of its own,
+        // so they never push one past the limit.
+        for (NSDictionary *row in rows)
+            if (targets.count < 240)
+                [targets addObject:row];
         return encoded(@{
             @"bounds":box(bounds),
             @"title" : validText(attribute((__bridge AXUIElementRef)win, @"AXTitle")),
