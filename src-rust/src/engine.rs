@@ -334,6 +334,8 @@ struct Run<'a> {
     chat: Option<&'a Mutex<Chat>>,
     workflow_steps: Vec<WorkflowStep>,
     workflow_uncertain: bool,
+    /// A card was answered for the action about to be sent.
+    asked: bool,
     workflow_parent: Option<String>,
     cleared: HashMap<(u32, u64), Cleared>,
 }
@@ -1872,6 +1874,7 @@ impl Runtime {
             chat,
             workflow_steps: Vec::new(),
             workflow_uncertain: false,
+            asked: false,
             workflow_parent: None,
             cleared: HashMap::new(),
         })
@@ -2299,6 +2302,7 @@ impl Runtime {
             chat,
             workflow_steps: Vec::new(),
             workflow_uncertain: false,
+            asked: false,
             workflow_parent: None,
             cleared: HashMap::new(),
         };
@@ -2884,7 +2888,7 @@ impl Run<'_> {
     }
     /// Copy this task's approvals onto a screen that was just read.
     fn known(&mut self, f: &mut Frame) {
-        let redacted = f.cleared.redacted;
+        let (redacted, shown) = (f.cleared.redacted, f.cleared.shown);
         let key = (f.window.pid, f.window.id);
         // A score names no text, so it covers only the page it was accepted
         // on. A masked copy has a masked title, so only a raw read can tell.
@@ -2898,6 +2902,7 @@ impl Run<'_> {
         }
         f.cleared = self.cleared.get(&key).cloned().unwrap_or_default();
         f.cleared.redacted = redacted;
+        f.cleared.shown = shown;
     }
     /// Nothing on a screen reaches a model while it holds text that resembles
     /// instructions to an AI, unless the user has read that text and said yes.
@@ -3846,6 +3851,9 @@ impl Run<'_> {
                 if key.as_ref().is_some_and(|key| self.already_sent(key)) {
                     self.ask_first(c, &f, &action, agent::SENT_BEFORE).await?;
                 }
+                // Either card showed the text that is about to be sent.
+                let carded =
+                    std::mem::take(&mut self.asked) || matches!(verdict, Verdict::Confirm(_));
                 self.ready().await?;
                 let started = Instant::now();
                 let dev = engine.device.clone();
@@ -3859,10 +3867,10 @@ impl Run<'_> {
                 let same = original == latest.identity()
                     || (!matches!(action.target.role.as_str(), "grid" | "ocr")
                         && guard::still_there(&before, &latest, &action)
-                        && (!matches!(verdict, Verdict::Confirm(_))
-                            || before.field_digest == latest.field_digest));
+                        && (!carded || before.field_digest == latest.field_digest));
                 ensure!(
-                    same && guard::injection_region(&latest).is_none(),
+                    same && guard::injection_region(&latest).is_none()
+                        && (carded || !guard::vouched(&latest)),
                     "Screen changed. Discarded the action."
                 );
                 if matches!(action.target.role.as_str(), "grid" | "ocr") {

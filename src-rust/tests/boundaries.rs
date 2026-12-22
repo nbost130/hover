@@ -1947,6 +1947,21 @@ fn yolo_asks_about_each_step_while_approved_suspicious_text_is_shown() {
         yolo(&f),
         Verdict::Confirm(reason) if reason.contains("approved reading")
     ));
+    // Safety mode and a connected client with the YOLO opt-in get the card too.
+    assert!(matches!(
+        judge(&f, &step, &pick(), Mode::Drive, Origin::Local, false),
+        Verdict::Confirm(reason) if reason.contains("approved reading")
+    ));
+    assert!(matches!(
+        reflexdesk::guard::judge_with(&f, &step, &pick(), Mode::Yolo, Origin::Mcp, false, true),
+        Verdict::Confirm(reason) if reason.contains("approved reading")
+    ));
+    // Masking can hide the words that made the passage match. The masked
+    // copy still knows the unmasked window showed it.
+    let mut masked = f.clone();
+    reflexdesk::guard::Redactor::default().sanitize(&mut masked, false);
+    masked.spans.clear();
+    assert!(masked.cleared.redacted && vouched(&masked));
     // Once the text has gone, the old approval changes nothing.
     f.spans.clear();
     assert!(!vouched(&f) && matches!(yolo(&f), Verdict::Allow));

@@ -117,6 +117,9 @@ pub struct Cleared {
     pub score: bool,
     /// The page this window last showed, unmasked. A score is for that page.
     pub place: String,
+    /// On a masked copy: the unmasked frame still showed approved text.
+    /// Masking can hide the words that make a passage match.
+    pub shown: bool,
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]

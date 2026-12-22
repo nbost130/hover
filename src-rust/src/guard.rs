@@ -234,6 +234,7 @@ impl Redactor {
             f.jpeg.clear();
         }
         f.restricted |= blocked;
+        f.cleared.shown = vouched(f);
         f.cleared.redacted = true;
         self.display_in_place(&mut f.window.title);
         self.display_in_place(&mut f.window.app);
@@ -460,6 +461,9 @@ pub fn injection_region(f: &Frame) -> Option<Rect> {
 pub fn vouched(f: &Frame) -> bool {
     if f.cleared.score {
         return true;
+    }
+    if f.cleared.redacted {
+        return f.cleared.shown;
     }
     if f.cleared.passages.is_empty() && f.cleared.masked.is_empty() {
         return false;
@@ -871,13 +875,14 @@ pub fn judge_with(
     }
     // The saved choice replaces local confirmation only. All validation,
     // protected targets and ambiguity checks above still run for every step.
+    // A yes to reading suspicious text was not a yes to acting on it. No
+    // mode and no client setting skips this card.
+    if vouched(f) {
+        return Confirm(
+            "This window shows text that resembles instructions to an AI. You approved reading it, so check each step here".into(),
+        );
+    }
     if mode.bypasses_review(origin) {
-        // A yes to reading suspicious text was not a yes to acting on it.
-        if vouched(f) {
-            return Confirm(
-                "This window shows text that resembles instructions to an AI. You approved reading it, so check each step here".into(),
-            );
-        }
         return Allow;
     }
     if p.model == crate::decision::FALLBACK_MODEL {

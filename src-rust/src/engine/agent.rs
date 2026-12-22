@@ -1330,10 +1330,15 @@ impl Run<'_> {
                 0
             };
             let opened = (landed != here).then(|| {
-                c.k.redactor.display(&format!(
-                    "{} “{}”",
-                    after_frame.window.app, after_frame.window.title
-                ))
+                // An app the user has not agreed to is not named to a model.
+                if apps.contains(&landed.0) || names_app(goal, &after_frame.window.app) {
+                    c.k.redactor.display(&format!(
+                        "{} “{}”",
+                        after_frame.window.app, after_frame.window.title
+                    ))
+                } else {
+                    "another app".into()
+                }
             });
             let switched = guard::switched(&f, &after_frame, &action.target);
             if !(c.p.pixels || c.p.thumbnails) {
@@ -1477,6 +1482,7 @@ impl Run<'_> {
             expires: review_expiry(),
         })
         .await?;
+        self.asked = true;
         if let Some(t) = self.tick.as_mut() {
             *t += waiting.elapsed()
         }
@@ -1541,6 +1547,8 @@ impl Run<'_> {
         self.known(f);
         let start = Instant::now();
         let verdict = guard::judge_with(f, s, pick, self.mode, self.origin, false, c.p.client_yolo);
+        // Either card showed the text that is about to be sent.
+        let carded = std::mem::take(&mut self.asked) || matches!(verdict, Verdict::Confirm(_));
         let rect = action.target.rect;
         let title = c.k.redactor.display(&action.label());
         f.clocks.safety = elapsed(start);
@@ -1630,12 +1638,15 @@ impl Run<'_> {
         } else {
             // What was approved includes the text that is about to be sent.
             guard::still_there(f, &latest, action)
-                && (!matches!(verdict, Verdict::Confirm(_))
-                    || f.field_digest == latest.field_digest)
+                && (!carded || f.field_digest == latest.field_digest)
         };
         // This action was chosen before any new suspicious text appeared, so
         // discard it. Asking here would approve the text and the old action.
-        if !same || guard::injection_region(&latest).is_some() {
+        // Approved text that came back after an uncarded choice gets a card too.
+        if !same
+            || guard::injection_region(&latest).is_some()
+            || (!carded && guard::vouched(&latest))
+        {
             // An approval was for the screen on the card. Never carry it over.
             ensure!(!matches!(verdict, Verdict::Confirm(_)), Moved.to_string());
             return Err(Moved.into());
