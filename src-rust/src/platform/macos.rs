@@ -103,6 +103,12 @@ struct Tree {
     spans: Vec<Span>,
     #[serde(default)]
     states: Vec<Span>,
+    #[serde(default)]
+    unnamed: Vec<Unnamed>,
+    #[serde(default)]
+    captions: Vec<Caption>,
+    #[serde(default)]
+    toggles: Vec<Rect>,
     secure: bool,
     changed: bool,
     partial: bool,
@@ -124,8 +130,11 @@ fn capture(win: &WindowInfo, ocr: bool, need_jpeg: bool) -> Result<(Pixels, f64)
 fn tree(win: &WindowInfo) -> (Tree, f64) {
     let b = win.bounds;
     let now = Instant::now();
-    let result = decode(unsafe { rd_ax(win.pid as i32, b.x, b.y, b.w, b.h, std::ptr::null()) })
-        .unwrap_or_default();
+    let mut result: Tree =
+        decode(unsafe { rd_ax(win.pid as i32, b.x, b.y, b.w, b.h, std::ptr::null()) })
+            .unwrap_or_default();
+    let named = name_unnamed(&result.unnamed, &result.captions, &result.toggles);
+    result.targets.extend(named);
     (result, elapsed(now))
 }
 pub(crate) fn region() -> String {

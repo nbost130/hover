@@ -448,7 +448,8 @@ pub fn judge_with(
         }
         Gesture::Click
             if !matches!(t.role.as_str(), "ocr" | "grid")
-                && (SAFE.is_match(t.label.trim())
+                // A name taken from nearby text never makes a control harmless.
+                && ((!t.borrowed && SAFE.is_match(t.label.trim()))
                     || (scored
                         && p.external < 0.15
                         && p.confidence >= 0.80

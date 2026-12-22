@@ -3,6 +3,7 @@ use reflexdesk::{
     fish,
     guard::*,
     model::*,
+    platform::{name_unnamed, Caption, Unnamed},
     research,
     settings::Prefs,
     store::Store,
@@ -1871,4 +1872,121 @@ fn only_a_readable_change_at_the_same_control_counts_as_switched() {
     let mut partial = switch("Wi-Fi", "on");
     partial.source = "Accessibility (partial)".into();
     assert!(!off.switched(&partial, &target));
+}
+
+fn at(x: f64, y: f64, w: f64) -> Rect {
+    Rect { x, y, w, h: 20. }
+}
+fn unnamed(role: &str, x: f64, switch: bool) -> Unnamed {
+    Unnamed {
+        role: role.into(),
+        rect: at(x, 100., 20.),
+        state: "off".into(),
+        switch,
+        parent: 5,
+        area: 2,
+    }
+}
+fn caption(text: &str, x: f64) -> Caption {
+    Caption {
+        text: text.into(),
+        rect: at(x, 100., 80.),
+        parent: 5,
+        area: 2,
+    }
+}
+fn names(u: &[Unnamed], c: &[Caption], toggles: &[Rect]) -> Vec<String> {
+    name_unnamed(u, c, toggles)
+        .into_iter()
+        .map(|t| t.label)
+        .collect()
+}
+
+#[test]
+fn a_checkbox_takes_the_title_on_its_right_before_text_on_its_left() {
+    for role in ["AXCheckBox", "AXRadioButton"] {
+        let found = name_unnamed(
+            &[unnamed(role, 300., false)],
+            &[
+                caption("Sidebar row", 200.),
+                caption("Keep me posted", 328.),
+            ],
+            &[],
+        );
+        assert_eq!(found[0].label, "Keep me posted", "{role}");
+        assert_eq!(found[0].state, "off");
+        assert!(found[0].borrowed);
+    }
+    // With nothing on the right, the text before it names it.
+    let u = [unnamed("AXCheckBox", 300., false)];
+    assert_eq!(names(&u, &[caption("Updates", 200.)], &[]), ["Updates"]);
+}
+
+#[test]
+fn a_switch_takes_only_the_name_before_it() {
+    let u = [unnamed("AXCheckBox", 500., true)];
+    let c = [caption("Bluetooth", 100.), caption("Help", 528.)];
+    assert_eq!(names(&u, &c, &[]), ["Bluetooth"]);
+    assert!(names(&u, &c[1..], &[]).is_empty());
+}
+
+#[test]
+fn a_borrowed_name_must_be_close_and_in_the_same_parent_or_scroll_area() {
+    let u = [unnamed("AXCheckBox", 800., false)];
+    // Too far on either side.
+    assert!(names(&u, &[caption("Sidebar", 20.)], &[]).is_empty());
+    assert!(names(&u, &[caption("Aside", 900.)], &[]).is_empty());
+    // Another line.
+    let mut below = caption("Below", 828.);
+    below.rect.y = 140.;
+    assert!(names(&u, &[below], &[]).is_empty());
+    let mut sidebar = caption("Sidebar", 700.);
+    sidebar.parent = 9;
+    sidebar.area = 8;
+    assert!(names(&u, std::slice::from_ref(&sidebar), &[]).is_empty());
+    // Two elements outside any scroll area do not share one.
+    sidebar.area = 0;
+    let mut bare = u.clone();
+    bare[0].area = 0;
+    assert!(names(&bare, std::slice::from_ref(&sidebar), &[]).is_empty());
+    sidebar.area = 2;
+    assert_eq!(names(&u, std::slice::from_ref(&sidebar), &[]), ["Sidebar"]);
+    sidebar.area = 8;
+    sidebar.parent = 5;
+    assert_eq!(names(&u, &[sidebar], &[]), ["Sidebar"]);
+}
+
+#[test]
+fn a_name_is_not_shared_or_taken_across_another_switch() {
+    let boxes = [
+        unnamed("AXCheckBox", 100., false),
+        unnamed("AXCheckBox", 220., false),
+    ];
+    let toggles = [boxes[0].rect, boxes[1].rect];
+    // The second box has no title of its own and must not take the first one's.
+    assert_eq!(
+        names(&boxes, &[caption("First", 122.)], &toggles),
+        ["First"]
+    );
+    let pair = [
+        unnamed("AXCheckBox", 300., true),
+        unnamed("AXCheckBox", 340., true),
+    ];
+    let toggles = [pair[0].rect, pair[1].rect];
+    assert_eq!(names(&pair, &[caption("Wi-Fi", 100.)], &toggles), ["Wi-Fi"]);
+}
+
+#[test]
+fn a_name_from_nearby_text_never_skips_review() {
+    let mut f = switch("Search", "off");
+    let step = Step::new("Click Search");
+    assert_eq!(
+        judge(&f, &step, &pick(), Mode::Drive, Origin::Local, false),
+        Verdict::Allow
+    );
+    f.targets[0].borrowed = true;
+    assert!(matches!(
+        judge(&f, &step, &pick(), Mode::Drive, Origin::Local, false),
+        Verdict::Confirm(_)
+    ));
 }
