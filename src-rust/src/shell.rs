@@ -413,6 +413,30 @@ fn resize_widget(
     }
     Ok(())
 }
+/// The nonce of the card in the confirm window.
+struct ShownCard(Mutex<String>);
+static SHOWN_CARD: ShownCard = ShownCard(Mutex::new(String::new()));
+impl ShownCard {
+    /// Holding the lock while the window changes keeps a late `dismiss` from
+    /// crossing with the next card.
+    fn show(&self, nonce: &str, window: impl FnOnce()) {
+        let mut shown = self.0.lock().unwrap();
+        *shown = nonce.into();
+        window();
+    }
+    /// A `dismiss` for one card leaves a newer card up. One without a nonce,
+    /// from an ending run, hides whatever is there, as Stop does. That path
+    /// takes no lock because Stop can arrive on the main thread.
+    fn dismiss(&self, nonce: Option<&str>, window: impl FnOnce()) {
+        let Some(nonce) = nonce else {
+            return window();
+        };
+        let shown = self.0.lock().unwrap();
+        if *shown == nonce {
+            window();
+        }
+    }
+}
 fn guard_window(app: &AppHandle) -> Result<WebviewWindow> {
     app.get_webview_window("confirm")
         .context("Missing review window")
@@ -630,9 +654,11 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
                 guard_window(app),
             ) {
                 if position(app, &win, card.rect, true).is_ok() {
-                    send(app, "confirm", "review", &payload);
-                    let _ = win.show();
-                    let _ = win.set_focus();
+                    SHOWN_CARD.show(&card.nonce, || {
+                        send(app, "confirm", "review", &payload);
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    });
                 }
             }
             return;
@@ -674,8 +700,10 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
             if kind == "halt" {
                 source_display_picker(app, None, 0);
             }
-            hide(app, "confirm");
-            hide(app, "overlay");
+            SHOWN_CARD.dismiss(payload["nonce"].as_str(), || {
+                hide(app, "confirm");
+                hide(app, "overlay");
+            });
         }
         "voice_asset" => {
             send(app, "widget", kind, &payload);
@@ -2235,6 +2263,21 @@ pub fn run() {
 }
 #[cfg(test)]
 mod profile_tests {
+    #[test]
+    fn a_late_dismiss_leaves_a_newer_card_up() {
+        let card = super::ShownCard(Default::default());
+        card.show("first", || {});
+        card.show("second", || {});
+        let hides = |nonce| {
+            let mut hidden = false;
+            card.dismiss(nonce, || hidden = true);
+            hidden
+        };
+        assert!(!hides(Some("first")), "the newer card was hidden");
+        assert!(hides(Some("second")));
+        assert!(hides(None), "Stop hides any card");
+    }
+
     #[test]
     fn one_copy_per_isolated_data_folder() {
         let first = tempfile::tempdir().unwrap();

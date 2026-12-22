@@ -1417,21 +1417,27 @@ async fn answering_a_card_never_hides_the_next_one() {
     );
     let events = Arc::new(std::sync::Mutex::new(Vec::new()));
     let log = events.clone();
-    let cards = AtomicUsize::new(0);
-    Arc::get_mut(&mut lab.rt).unwrap().sink = Arc::new(move |kind, _| {
+    let cards = Arc::new(AtomicUsize::new(0));
+    let logged = cards.clone();
+    let dismissed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let nonces = dismissed.clone();
+    Arc::get_mut(&mut lab.rt).unwrap().sink = Arc::new(move |kind, data| {
         if kind == "review" {
+            log.lock().unwrap().push(kind.to_string());
             cards.fetch_add(1, SeqCst);
-        } else if kind == "dismiss" {
-            // Give a task that is already awake time to open its next card.
-            for _ in 0..200 {
-                if cards.load(SeqCst) > 1 {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        } else {
             return;
         }
+        if kind != "dismiss" {
+            return;
+        }
+        // Give a task that is already awake time to open its next card.
+        for _ in 0..200 {
+            if cards.load(SeqCst) > 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        nonces.lock().unwrap().push(data["nonce"].clone());
         log.lock().unwrap().push(kind.to_string());
     });
     let rt = lab.rt.clone();
@@ -1443,21 +1449,22 @@ async fn answering_a_card_never_hides_the_next_one() {
         )
         .await
     });
-    for label in ["Send Email", "Delete File"] {
+    let mut answered = Vec::new();
+    for (i, label) in ["Send Email", "Delete File"].into_iter().enumerate() {
         // Wait by the clock. With two workers, `pending` can give up while a
-        // loaded machine is still starting the task.
-        let card = tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                if let Some(card) = lab.rt.card() {
-                    break card;
-                }
+        // loaded machine is still starting the task. A card is pending before
+        // its review event, so wait for the event.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while logged.load(SeqCst) <= i {
                 sleep(Duration::from_millis(8)).await;
             }
         })
         .await
         .expect("Expected an approval");
+        let card = lab.rt.card().expect("Expected an approval");
         assert!(card.label.contains(label), "{}", card.label);
         lab.rt.respond(&card.nonce, true).unwrap();
+        answered.push(card.nonce);
     }
     job.await.unwrap().unwrap();
     assert_eq!(lab.count(), 2);
@@ -1465,6 +1472,7 @@ async fn answering_a_card_never_hides_the_next_one() {
         *events.lock().unwrap(),
         ["review", "dismiss", "review", "dismiss"]
     );
+    assert_eq!(*dismissed.lock().unwrap(), answered);
 }
 
 #[tokio::test]

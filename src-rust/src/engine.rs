@@ -1554,7 +1554,11 @@ impl Runtime {
         drop(pending);
         // Take the card down before waking the step. The step may already be
         // gone, or may put up its next card at once, which this must not hide.
-        self.event("dismiss", json!({"req_id":item.card.req_id}));
+        // The nonce keeps a late dismiss from hiding another task's card.
+        self.event(
+            "dismiss",
+            json!({"req_id":item.card.req_id,"nonce":item.card.nonce}),
+        );
         if allow {
             ensure!(self.lock.approved(item.ticket), "Run cancelled");
             item.answer
