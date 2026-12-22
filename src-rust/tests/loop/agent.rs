@@ -2592,6 +2592,38 @@ fn textedit(result: Option<&'static str>) -> Scenario {
 }
 
 #[tokio::test]
+async fn planned_text_with_line_breaks_is_reviewed_and_typed_as_one_line() {
+    let lab = Scenario::new(
+        Device {
+            textedit: true,
+            text_result: Some("hello from Hover"),
+            ..Default::default()
+        },
+        vec![
+            AgentMove::Type {
+                goal: "Add the greeting".into(),
+                target: Some("el_001".into()),
+                text: "hello\r\n\nfrom\u{2028}Hover\u{2029}".into(),
+                submit: false,
+                reason: String::new(),
+            },
+            done(),
+        ],
+        screen(),
+    );
+    let job = lab.start("Add a greeting to this note", Origin::Local);
+    let card = lab.review().await;
+    assert!(
+        card.details.contains("hello from Hover"),
+        "{}",
+        card.details
+    );
+    lab.rt.respond(&card.nonce, true).unwrap();
+    assert_eq!(job.await.unwrap().unwrap()["verified"], true);
+    assert!(lab.d.typed.load(SeqCst));
+}
+
+#[tokio::test]
 async fn textedit_literal_insertion() {
     for goal in [
         "Type hello from Hover",

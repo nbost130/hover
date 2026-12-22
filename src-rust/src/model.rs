@@ -503,10 +503,13 @@ impl Step {
         );
         if let Some(t) = &self.text {
             ensure!(
+                t.len() <= 1500,
+                "That text is too long to type at once. The limit is 1500 characters, fewer with accents or emoji."
+            );
+            ensure!(
                 !t.is_empty()
-                    && t.len() <= 1500
                     && !t.chars().any(|v| v.is_control()
-                        || matches!(v,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')),
+                        || matches!(v,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')),
                 "Only plain text is accepted"
             );
         }

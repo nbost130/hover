@@ -129,6 +129,19 @@ fn has_followup(goal: &str) -> bool {
         .iter()
         .any(|word| q.contains(word))
 }
+/// A line break typed into another app can submit a form or send a message
+/// early, so planned text with breaks is typed as one line.
+fn one_line(text: String) -> String {
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if !text.contains(breaks) {
+        return text;
+    }
+    text.split(breaks)
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 // A planner cannot claim a whole sequence finished after just opening
 // an app. Count explicit input verbs, without treating a requested summary
 // or a single "open the browser and search" as another physical action.
@@ -649,7 +662,7 @@ impl Run<'_> {
                 } => (
                     Step {
                         goal: if goal.trim().is_empty() { reason } else { goal },
-                        text: Some(text),
+                        text: Some(one_line(text)),
                         submit,
                         ..Default::default()
                     },
