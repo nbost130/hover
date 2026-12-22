@@ -563,6 +563,101 @@ pub fn add_word(f: &mut Frame, word: Target) {
     });
     f.targets.push(word);
 }
+/// A switch, checkbox or radio button that has no name of its own.
+#[derive(Default, Clone, serde::Deserialize)]
+#[serde(default)]
+pub struct Unnamed {
+    pub role: String,
+    pub rect: Rect,
+    pub state: String,
+    pub switch: bool,
+    /// Where it sits in the accessibility tree. Area 0 is no scroll area.
+    pub parent: u32,
+    pub area: u32,
+}
+/// Text that may name one.
+#[derive(Default, Clone, serde::Deserialize)]
+#[serde(default)]
+pub struct Caption {
+    pub text: String,
+    pub rect: Rect,
+    pub parent: u32,
+    pub area: u32,
+}
+// Points. A checkbox title hugs its box. A settings row can put a switch far
+// to the right of its name.
+const TITLE_AFTER: f64 = 32.;
+const NAME_BEFORE: f64 = 480.;
+/// Name each control from text on its line, in the same parent or scroll area.
+/// Checkboxes and radio buttons look right first, switches only left. A control
+/// with no such text stays unnamed and is not offered. `toggles` holds every
+/// switch and menu in the window: a name never reaches across one.
+pub fn name_unnamed(unnamed: &[Unnamed], captions: &[Caption], toggles: &[Rect]) -> Vec<Target> {
+    let same_line = |c: &Caption, r: Rect| {
+        let y = r.center().1;
+        y >= c.rect.y && y <= c.rect.y + c.rect.h
+    };
+    let near = |c: &Caption, u: &Unnamed| {
+        same_line(c, u.rect) && (c.parent == u.parent || (u.area != 0 && c.area == u.area))
+    };
+    let blocked = |u: &Unnamed, from: f64, to: f64| {
+        let y = u.rect.center().1;
+        toggles
+            .iter()
+            .any(|t| *t != u.rect && t.x > from && t.x < to && y >= t.y && y <= t.y + t.h)
+    };
+    let mut claimed = vec![false; captions.len()];
+    let mut names = vec![None; unnamed.len()];
+    // Titles to the right go first, so the next box along cannot take one.
+    for (i, u) in unnamed.iter().enumerate().filter(|(_, u)| !u.switch) {
+        let end = u.rect.x + u.rect.w;
+        let title = captions
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                near(c, u)
+                    && c.rect.x >= end - 4.
+                    && c.rect.x - end <= TITLE_AFTER
+                    && !blocked(u, u.rect.x, c.rect.x)
+            })
+            .min_by(|a, b| a.1.rect.x.total_cmp(&b.1.rect.x));
+        if let Some((at, c)) = title {
+            claimed[at] = true;
+            names[i] = Some(c.text.clone());
+        }
+    }
+    for (i, u) in unnamed.iter().enumerate() {
+        if names[i].is_some() {
+            continue;
+        }
+        names[i] = captions
+            .iter()
+            .enumerate()
+            .filter(|(at, c)| {
+                !claimed[*at]
+                    && near(c, u)
+                    && c.rect.x < u.rect.x
+                    && u.rect.x - (c.rect.x + c.rect.w) <= NAME_BEFORE
+                    && !blocked(u, c.rect.x, u.rect.x)
+            })
+            .max_by(|a, b| a.1.rect.x.total_cmp(&b.1.rect.x))
+            .map(|(_, c)| c.text.clone());
+    }
+    unnamed
+        .iter()
+        .zip(names)
+        .filter_map(|(u, name)| {
+            Some(Target {
+                label: name?,
+                role: u.role.clone(),
+                state: u.state.clone(),
+                rect: u.rect,
+                borrowed: true,
+                ..Default::default()
+            })
+        })
+        .collect()
+}
 pub fn annotate(frame: &mut Frame) {
     if frame.spans.is_empty() || frame.targets.is_empty() {
         return;
