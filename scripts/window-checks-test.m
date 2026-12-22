@@ -182,6 +182,11 @@ static void checkRefusalKind(void) {
     CHECK(kind(7) == 1);
     use(unfinished, @[unfinished, ordinary(0)]);
     CHECK(kind(7) == 2);
+    // The list of windows did not load, so a private twin may be missing.
+    fixtureApp = @{@"AXFocusedWindow": ordinary(0), @"AXWindows": NSNull.null};
+    CHECK(kind(7) == 2);
+    fixtureApp = @{@"AXFocusedWindow": plain, @"AXWindows": NSNull.null};
+    CHECK(kind(1) == 0);
 }
 
 static void checkAskedWindow(void) {

@@ -1263,7 +1263,11 @@ int rd_window_private(int pid, uint32_t wid, double x, double y, double w, doubl
         NSArray *windows = windowsForID(app, wid, CGRectMake(x, y, w, h));
         // Which of several twins gets captured is unknown, so each must pass.
         // A private one settles the answer. An unfinished one does not.
-        RDPrivacy found = windows.count ? RDWindowOrdinary : RDWindowUnchecked;
+        // Without a matching id or the app's full list, a twin could be missing.
+        bool complete = windows.count &&
+            (knownWindowID((__bridge AXUIElementRef)windows[0]) ||
+             [attribute(app, @"AXWindows") isKindOfClass:NSArray.class]);
+        RDPrivacy found = complete ? RDWindowOrdinary : RDWindowUnchecked;
         for (id window in windows) {
             RDPrivacy one = windowPrivacy((__bridge AXUIElementRef)window);
             if (one != RDWindowOrdinary) found = one;

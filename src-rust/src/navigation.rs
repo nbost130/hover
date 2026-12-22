@@ -579,6 +579,11 @@ pub(crate) fn is_browser(app: &str) -> bool {
         .strip_suffix(".app")
         .or_else(|| trimmed.strip_suffix(".exe"))
         .unwrap_or(trimmed);
+    // Test versions keep the browser's name: "Google Chrome Canary".
+    let trimmed = [" Beta", " Dev", " Canary", " Nightly"]
+        .iter()
+        .find_map(|channel| trimmed.strip_suffix(channel))
+        .unwrap_or(trimmed);
     [
         "Safari",
         "Google Chrome",
@@ -594,7 +599,17 @@ pub(crate) fn is_browser(app: &str) -> bool {
         "Vivaldi",
         "Orion",
         "Zen",
+        "Zen Browser",
         "Safari Technology Preview",
+        "Firefox Developer Edition",
+        "Opera GX",
+        "Tor Browser",
+        "LibreWolf",
+        "Waterfox",
+        "DuckDuckGo",
+        "Comet",
+        "Dia",
+        "ChatGPT Atlas",
     ]
     .iter()
     .any(|name| trimmed.eq_ignore_ascii_case(name))
@@ -709,6 +724,8 @@ mod tests {
         assert_eq!(application("cursor"), Some("Cursor"));
         assert!(is_browser("Google Chrome"));
         assert!(is_browser("Safari.app"));
+        assert!(is_browser("Google Chrome Canary"));
+        assert!(is_browser("Firefox Developer Edition"));
         assert!(!is_browser("Calculator"));
     }
     #[test]

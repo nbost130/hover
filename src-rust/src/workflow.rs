@@ -111,8 +111,9 @@ pub(crate) fn hint(text: &str, redactor: &Redactor, limit: usize) -> String {
 pub(crate) fn trigger(text: &str, redactor: &Redactor) -> String {
     // Dictated words are private, so nothing after a typing verb is kept
     // except a destination this can recognize as one.
-    static TYPING: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:type|enter|write|paste)\s+").unwrap());
+    static TYPING: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:type|enter|write|paste)(?:\s*:\s*|\s+)").unwrap()
+    });
     static LAST: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"(?i)^(?:.*\s)?(into|in)\s+(.+)$").unwrap());
     static FIRST: LazyLock<regex::Regex> =
@@ -121,7 +122,7 @@ pub(crate) fn trigger(text: &str, redactor: &Redactor) -> String {
         return hint(text, redactor, 200);
     };
     let before = navigation::without_prefix(&text[..input.end()]);
-    let before = before.trim_end();
+    let before = before.trim_end_matches([':', ' ']).trim_end();
     let prefix = if before.contains(char::is_whitespace) {
         hint(before, redactor, 160)
     } else {
@@ -536,6 +537,10 @@ mod tests {
                 "type in the Notes app",
             ),
             ("In Slack, type hello there", "In Slack, type current input"),
+            (
+                "Open Notes and type: private words",
+                "Open Notes and type current input",
+            ),
         ] {
             assert_eq!(trigger(said, &redactor), kept, "{said}");
         }

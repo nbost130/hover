@@ -2657,6 +2657,39 @@ async fn an_app_the_planner_chose_is_not_read_without_a_yes_in_yolo() {
     }
 }
 #[tokio::test]
+async fn an_answered_launch_card_also_agrees_to_the_app_it_opens() {
+    // The text on the first screen puts up a launch card even in YOLO.
+    let lab = yolo(
+        Device {
+            launched_pid: Some(31),
+            suspicious_except: Some(usize::MAX),
+            ..Default::default()
+        },
+        vec![launch(), click("Refresh Metrics"), done()],
+    );
+    let job = lab.start(
+        "Bring up my weekly list and get fresh numbers",
+        Origin::Local,
+    );
+    let mut cards = vec![];
+    while !job.is_finished() {
+        if let Some(card) = lab.rt.card() {
+            lab.rt.respond(&card.nonce, true).unwrap();
+            cards.push(card.label);
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    job.await.unwrap().unwrap();
+    assert!(
+        cards.iter().any(|l| l.starts_with("Open Notes")),
+        "{cards:?}"
+    );
+    assert!(
+        !cards.iter().any(|l| l.starts_with("Carry on in")),
+        "{cards:?}"
+    );
+}
+#[tokio::test]
 async fn a_launch_is_dropped_if_approved_suspicious_text_is_back() {
     // The planner chooses the app from the one clean read. The text is back on
     // the last look before the launch, and no card was shown for the launch.
