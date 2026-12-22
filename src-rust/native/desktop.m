@@ -539,11 +539,12 @@ static bool chromeLabelIsPrivate(NSString *text) {
            [trimmed isEqual:@"leave incognito"] ||
            [trimmed isEqual:@"close incognito"];
 }
-// A read that timed out is not the same as an attribute the element lacks.
-static id checkedAttribute(AXUIElementRef e, NSString *k, bool *timedOut) {
+// A read that timed out, or met an element destroyed meanwhile, is not the same
+// as an attribute the element lacks.
+static id checkedAttribute(AXUIElementRef e, NSString *k, bool *unread) {
     CFTypeRef result = NULL;
     AXError status = AXUIElementCopyAttributeValue(e, (__bridge CFStringRef)k, &result);
-    if (status == kAXErrorCannotComplete) *timedOut = true;
+    if (status == kAXErrorCannotComplete || status == kAXErrorInvalidUIElement) *unread = true;
     return status == kAXErrorSuccess ? CFBridgingRelease(result) : nil;
 }
 // A tab costs about four nodes, so these ceilings are far beyond an ordinary
@@ -556,16 +557,16 @@ static const CFAbsoluteTime privateCheckSeconds = 2.0;
 // An incomplete check cannot authorize reading a page, so it counts as private.
 static bool browserWindowIsPrivate(AXUIElementRef window) {
     if (!window) return true;
-    bool timedOut = false;
-    if (titleMentionsPrivate(validText(checkedAttribute(window, @"AXTitle", &timedOut))) ||
-        titleMentionsPrivate(validText(checkedAttribute(window, @"AXDescription", &timedOut))) || timedOut)
+    bool unread = false;
+    if (titleMentionsPrivate(validText(checkedAttribute(window, @"AXTitle", &unread))) ||
+        titleMentionsPrivate(validText(checkedAttribute(window, @"AXDescription", &unread))) || unread)
         return true;
     NSMutableArray *queue = [NSMutableArray arrayWithObject:(__bridge id)window];
     CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
     for (NSUInteger i = 0; i < queue.count; i++) {
         if (CFAbsoluteTimeGetCurrent() - start >= privateCheckSeconds) return true;
         AXUIElementRef el = (__bridge AXUIElementRef)queue[i];
-        NSString *role = validText(checkedAttribute(el, @"AXRole", &timedOut));
+        NSString *role = validText(checkedAttribute(el, @"AXRole", &unread));
         if (!role.length) return true;
         if ([role isEqual:@"AXWebArea"] || [role isEqual:@"AXScrollArea"] ||
             [role isEqual:@"AXMenuBar"] || [role isEqual:@"AXMenu"])
@@ -573,14 +574,14 @@ static bool browserWindowIsPrivate(AXUIElementRef window) {
         if (i > 0 && ([role isEqual:@"AXButton"] || [role isEqual:@"AXMenuButton"] ||
                       [role isEqual:@"AXPopUpButton"] || [role isEqual:@"AXStaticText"] ||
                       [role isEqual:@"AXGroup"] || [role isEqual:@"AXToolbar"])) {
-            if (chromeLabelIsPrivate(validText(checkedAttribute(el, @"AXTitle", &timedOut))) ||
-                chromeLabelIsPrivate(validText(checkedAttribute(el, @"AXDescription", &timedOut))) ||
-                chromeLabelIsPrivate(validText(checkedAttribute(el, @"AXHelp", &timedOut))) ||
-                chromeLabelIsPrivate(validText(checkedAttribute(el, @"AXValue", &timedOut))))
+            if (chromeLabelIsPrivate(validText(checkedAttribute(el, @"AXTitle", &unread))) ||
+                chromeLabelIsPrivate(validText(checkedAttribute(el, @"AXDescription", &unread))) ||
+                chromeLabelIsPrivate(validText(checkedAttribute(el, @"AXHelp", &unread))) ||
+                chromeLabelIsPrivate(validText(checkedAttribute(el, @"AXValue", &unread))))
                 return true;
         }
-        id children = checkedAttribute(el, @"AXChildren", &timedOut);
-        if (timedOut) return true;
+        id children = checkedAttribute(el, @"AXChildren", &unread);
+        if (unread) return true;
         // A window with nothing in it has no tree to check yet.
         if (!i && (![children isKindOfClass:NSArray.class] || ![children count])) return true;
         if ([children isKindOfClass:NSArray.class]) {

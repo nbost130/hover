@@ -17,11 +17,13 @@ static pid_t frontPID = 1234, elementPID = 1234;
 static NSInteger topNumber = 50;
 static NSString *ownerBundle = @"com.google.Chrome", *ownerPath = @"/Applications/Google Chrome.app";
 
-// NSNull stands for a read that timed out.
+// NSNull stands for a read that timed out, this for one from a destroyed element.
+static NSString *const destroyed = @"<destroyed element>";
 static AXError fixtureAttribute(AXUIElementRef el, CFStringRef key, CFTypeRef *value) {
     id result = ((__bridge NSDictionary *)el)[(__bridge NSString *)key];
     if (!result) return kAXErrorNoValue;
     if (result == NSNull.null) return kAXErrorCannotComplete;
+    if (result == destroyed) return kAXErrorInvalidUIElement;
     *value = CFBridgingRetain(result);
     return kAXErrorSuccess;
 }
@@ -145,6 +147,8 @@ static void checkPrivateWalk(void) {
     CHECK(walk(@[@{@"AXRole": @"AXGroup", @"AXChildren": NSNull.null}]));
     CHECK(walk(@[@{@"AXRole": @"AXButton", @"AXDescription": NSNull.null}]));
     CHECK(walk(@[@{}]));
+    CHECK(walk(@[@{@"AXRole": @"AXToolbar", @"AXChildren": destroyed}]));
+    CHECK(walk(@[@{@"AXRole": @"AXButton", @"AXDescription": destroyed}]));
     // A walk still running at the two-second ceiling counts as private. These
     // twenty buttons take about one second on the first clock and four on the second.
     tick = 0.05;
