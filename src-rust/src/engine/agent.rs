@@ -237,12 +237,14 @@ impl std::fmt::Display for Moved {
 impl std::error::Error for Moved {}
 /// The window checks run before and after input. Once an input is out, the
 /// reason for stopping has to say that it was sent.
-fn after_input(error: anyhow::Error) -> anyhow::Error {
+/// The native scan's own two errors can come first, before there is a frame.
+pub(super) fn after_input(error: anyhow::Error) -> anyhow::Error {
     match error.to_string().as_str() {
-        "Focus changed. I stopped before working in a different window." => {
+        "Focus changed. I stopped before working in a different window."
+        | "Front window changed during capture" => {
             anyhow::anyhow!("Input sent. Focus changed, so verification stopped.")
         }
-        "Protected window excluded" => {
+        "Protected window excluded" | "Incognito or private window excluded" => {
             anyhow::anyhow!("Protected screen after action. Verification stopped.")
         }
         "I stopped before sharing an untrusted screen or taking another action." => {

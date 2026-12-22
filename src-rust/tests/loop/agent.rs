@@ -1867,6 +1867,32 @@ async fn planner_says_the_input_went_out_when_it_stops_after_it() {
             },
             true,
         ),
+        // The native scan can fail before it has a frame to check.
+        (
+            "Input sent. Focus changed, so verification stopped.",
+            TestWindow {
+                fail_after: Some((0, "Front window changed during capture")),
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            "Protected screen after action. Verification stopped.",
+            TestWindow {
+                fail_after: Some((0, "Incognito or private window excluded")),
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            "Protected screen after action. Verification stopped.",
+            TestWindow {
+                result: true,
+                fail_after: Some((2, "Incognito or private window excluded")),
+                ..Default::default()
+            },
+            true,
+        ),
     ] {
         let lab = Scenario::new(
             Device {

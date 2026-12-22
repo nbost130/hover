@@ -2628,7 +2628,11 @@ impl Run<'_> {
     }
     async fn observe_feedback(&mut self, expected: &WindowInfo, pixels: bool) -> Result<Frame> {
         self.ready().await?;
-        let after = self.engine.observe(pixels).await?;
+        let after = self
+            .engine
+            .observe(pixels)
+            .await
+            .map_err(agent::after_input)?;
         ensure!(
             after.window.id == expected.id && after.window.pid == expected.pid,
             "Input sent. Focus changed, so verification stopped."

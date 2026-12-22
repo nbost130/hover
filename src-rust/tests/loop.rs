@@ -41,6 +41,10 @@ struct TestWindow {
     /// A line that appears after input and then stays.
     result: bool,
     reads: AtomicUsize,
+    /// The native scan fails with this before any input.
+    fail_before: Option<&'static str>,
+    /// The native scan fails from this read after input, before it has a frame.
+    fail_after: Option<(usize, &'static str)>,
 }
 impl DesktopDriver for TestWindow {
     fn supports(&self) -> reflexdesk::platform::Capabilities {
@@ -108,6 +112,12 @@ impl DesktopDriver for TestWindow {
         };
         if self.slow_scan {
             std::thread::sleep(Duration::from_millis(20));
+        }
+        if let (false, Some(error)) = (sent, self.fail_before) {
+            anyhow::bail!(error);
+        }
+        if let Some((from, error)) = self.fail_after {
+            anyhow::ensure!(!sent || read < from, error);
         }
         if sent && self.partial_after {
             f.source.push_str(" (partial)");
@@ -1633,6 +1643,47 @@ async fn settling_rejects_a_stale_positive_vote() {
         .unwrap()
         .iter()
         .any(|r| r.phase == "unverified"));
+}
+
+#[tokio::test]
+async fn a_native_scan_error_after_input_says_the_input_went_out() {
+    for (native, expected) in [
+        (
+            "Front window changed during capture",
+            "Input sent. Focus changed, so verification stopped.",
+        ),
+        (
+            "Incognito or private window excluded",
+            "Protected screen after action. Verification stopped.",
+        ),
+    ] {
+        for before in [false, true] {
+            let lab = Lab::new(
+                TestWindow {
+                    fail_before: before.then_some(native),
+                    fail_after: (!before).then_some((0, native)),
+                    ..Default::default()
+                },
+                0,
+                false,
+            );
+            let error = lab
+                .start(Origin::Local)
+                .await
+                .unwrap()
+                .unwrap_err()
+                .to_string();
+            assert_eq!(error, if before { native } else { expected });
+            assert_eq!(lab.count(), usize::from(!before));
+            assert!(lab
+                .rt
+                .store
+                .history()
+                .unwrap()
+                .iter()
+                .all(|r| r.phase != "verified"));
+        }
+    }
 }
 
 #[tokio::test]
