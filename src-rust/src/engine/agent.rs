@@ -88,12 +88,33 @@ fn has_followup(goal: &str) -> bool {
 // A planner cannot claim a whole sequence finished after just opening
 // an app. Count explicit input verbs, without treating a requested summary
 // or a single "open the browser and search" as another physical action.
-fn required_actions(goal: &str) -> usize {
+fn required_actions(goal: &str, submissions: usize) -> usize {
     static INPUT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)(?:^|\bthen\s+|\band\s+|;\s*)(?:(?:please|also)\s+)?(?:double[ -]click|click|tap|type|paste|press|drag|scroll)\s+").unwrap()
     });
     let clean = navigation::without_prefix(goal);
-    let n = INPUT.find_iter(&clean).count();
+    let mut n = 0;
+    let mut typed = false;
+    let mut remaining = submissions;
+    for verb in INPUT.find_iter(&clean) {
+        let action = verb.as_str().trim_end().to_ascii_lowercase();
+        let key = clean[verb.end()..]
+            .split(|c: char| !c.is_alphabetic())
+            .next()
+            .unwrap_or("");
+        // A submitted Type already presses Enter. Count that explicit pair
+        // once without changing the physical gesture index or step limit.
+        if remaining > 0
+            && typed
+            && action.ends_with("press")
+            && (key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return"))
+        {
+            remaining -= 1;
+        } else {
+            n += 1;
+        }
+        typed = action.ends_with("type") || action.ends_with("paste");
+    }
     (n + usize::from(wants_navigation(&clean))).max(1)
 }
 fn wants_navigation(goal: &str) -> bool {
@@ -268,6 +289,7 @@ pub(super) struct Progress {
     looked_up: Option<(u32, u64)>,
     last_verified: bool,
     count: usize,
+    submissions: usize,
 }
 /// One input that went out, kept so it is not sent a second time by mistake.
 struct Sent {
@@ -408,6 +430,7 @@ impl Run<'_> {
             looked_up: None,
             last_verified: false,
             count: 0,
+            submissions: 0,
         });
         let mut history = start.history;
         // Every input sent, the screen it was sent to, and whether it worked.
@@ -425,6 +448,7 @@ impl Run<'_> {
         let mut expected = start.expected;
         let mut waits = 0;
         let mut count = start.count;
+        let mut submissions = start.submissions;
         let mut last_verified = start.last_verified;
         let mut moved = 0;
         // The last step closed its window, so there may be nothing to read.
@@ -489,6 +513,7 @@ impl Run<'_> {
                         looked_up,
                         last_verified,
                         count,
+                        submissions,
                     });
                 }
                 return Ok(json!({
@@ -858,7 +883,11 @@ impl Run<'_> {
                             json!({"answer":format!("I took no action. {reply}"),"steps":0,"verified":false}),
                         );
                     }
-                    if count < required_actions(goal)
+                    // An app already in front needs no launch, so that step
+                    // is not missing.
+                    let in_front = usize::from(launches.is_empty() && wants_navigation(goal));
+                    let missing = count + in_front < required_actions(goal, submissions);
+                    if missing
                         && turn < TURNS
                         && !history.last().is_some_and(|s| s.starts_with("Incomplete:"))
                     {
@@ -868,9 +897,11 @@ impl Run<'_> {
                         }
                         continue;
                     }
-                    ensure!(count >= required_actions(goal),
+                    // The count is a guess from the wording. After one nudge
+                    // it must not fail a task that has sent input.
+                    ensure!(!missing || !actions.is_empty(),
                         "The execution model stopped before completing all requested steps. Check the current window.");
-                    if !last_verified || unresolved.is_some() {
+                    if missing || !last_verified || unresolved.is_some() {
                         self.log(
                             "unverified",
                             "Result unconfirmed",
@@ -960,7 +991,8 @@ impl Run<'_> {
                         return Ok(receipt.value);
                     }
                     let Some(pid) = receipt.pid else {
-                        if has_followup(goal) || !navigation_first || required_actions(goal) > 1 {
+                        if has_followup(goal) || !navigation_first || required_actions(goal, 0) > 1
+                        {
                             self.log(
                                 "unverified",
                                 "Task unfinished",
@@ -1215,6 +1247,7 @@ impl Run<'_> {
                     self.ask_first(c, &f, &action, SENT_BEFORE).await?;
                 }
             }
+            let pauses = engine.lock.pauses();
             let result = match self
                 .execute_agent_action(
                     c,
@@ -1226,9 +1259,12 @@ impl Run<'_> {
                 )
                 .await
             {
-                Err(error) if moved < 3 && error.is::<Moved>() => {
+                Err(error)
+                    if error.is::<Moved>() && (moved < 3 || engine.lock.pauses() != pauses) =>
+                {
                     // Nothing was sent. Read the window again and choose again.
-                    moved += 1;
+                    // Each pause took a Resume, so it is not the window moving.
+                    moved += usize::from(engine.lock.pauses() == pauses);
                     self.log(
                         "observed",
                         "The window changed first",
@@ -1324,6 +1360,9 @@ impl Run<'_> {
                 }
             };
             last_verified = verified_change;
+            if matches!(action.gesture, Gesture::Type { submit: true, .. }) {
+                submissions += 1;
+            }
             // An explicit single click needs no generated closing turn once
             // the normal verification loop has seen the control change.
             if fresh
@@ -1333,7 +1372,7 @@ impl Run<'_> {
                 && !commits
                 && matches!(action.gesture, Gesture::Click)
                 && !has_followup(goal)
-                && required_actions(goal) == 1
+                && required_actions(goal, submissions) == 1
                 && (after_frame.window.pid, after_frame.window.id) == here
             {
                 let answer =
@@ -1528,6 +1567,7 @@ impl Run<'_> {
             Some(action.target.rect),
         )?;
         let waiting = Instant::now();
+        let approval = self.card_life();
         self.review(Review {
             nonce: Uuid::new_v4().to_string(),
             req_id: self.id.clone(),
@@ -1540,7 +1580,7 @@ impl Run<'_> {
             expires: review_expiry(),
         })
         .await?;
-        self.asked = true;
+        self.asked = Some(approval);
         if let Some(t) = self.tick.as_mut() {
             *t += waiting.elapsed()
         }
@@ -1605,8 +1645,7 @@ impl Run<'_> {
         self.known(f);
         let start = Instant::now();
         let verdict = guard::judge_with(f, s, pick, self.mode, self.origin, false, c.p.client_yolo);
-        // Either card showed the text that is about to be sent.
-        let carded = std::mem::take(&mut self.asked) || matches!(verdict, Verdict::Confirm(_));
+        let mut approval = std::mem::take(&mut self.asked);
         let rect = action.target.rect;
         let title = c.k.redactor.display(&action.label());
         f.clocks.safety = elapsed(start);
@@ -1650,6 +1689,7 @@ impl Run<'_> {
             };
             self.log("review", &title, reason, Some(f), Some(pick), Some(rect))?;
             let waiting = Instant::now();
+            approval = Some(self.card_life());
             self.review(card).await?;
             if let Some(t) = self.tick.as_mut() {
                 *t += waiting.elapsed()
@@ -1660,57 +1700,82 @@ impl Run<'_> {
                 json!({"phase":"target","step":self.step,"rect":rect}),
             );
         }
-        self.ready().await?;
-        let start = Instant::now();
-        let dev = engine.device.clone();
-        let window = f.window.clone();
-        tokio::task::spawn_blocking(move || dev.focus(&window)).await??;
+        // Either card showed the text that is about to be sent.
+        let carded = approval.is_some();
+        let mut start;
         let visual = matches!(action.target.role.as_str(), "ocr" | "grid");
-        let mut latest = self
-            .agent_read(visual, Some((f.window.pid, f.window.id)))
-            .await
-            .map_err(|error| {
-                let retry = error.to_string().starts_with("Focus changed")
-                    && !matches!(verdict, Verdict::Confirm(_));
-                if retry {
-                    Moved.into()
+        // A mouse or key press pauses the run at any moment. A look it cuts
+        // short proves nothing either way, so wait for Resume.
+        let latest = loop {
+            self.ready().await?;
+            // Time spent waiting for Resume is not safety work.
+            start = Instant::now();
+            let pauses = engine.lock.pauses();
+            let look = async {
+                let dev = engine.device.clone();
+                let window = f.window.clone();
+                tokio::task::spawn_blocking(move || dev.focus(&window)).await??;
+                let mut latest = self
+                    .agent_read(visual, Some((f.window.pid, f.window.id)))
+                    .await
+                    .map_err(|error| {
+                        let retry = error.to_string().starts_with("Focus changed")
+                            && !matches!(verdict, Verdict::Confirm(_));
+                        if retry {
+                            Moved.into()
+                        } else {
+                            error
+                        }
+                    })?;
+                self.known(&mut latest);
+                let same = if action.target.role == "GrokComposer" {
+                    // Feeds and counters can refresh independently of this form. The native
+                    // write additionally verifies focus, origin and exact value before Enter.
+                    f.window == latest.window
+                        && super::grok::composer(f)
+                            .zip(super::grok::composer(&latest))
+                            .is_some_and(|(a, b)| {
+                                a.rect == b.rect
+                                    && a.role == b.role
+                                    && a.label == b.label
+                                    && a.rect == action.target.rect
+                            })
+                } else if visual {
+                    latest.identity() == f.identity() && f.matches_visual(&latest)
                 } else {
-                    error
+                    // What was approved includes the text that is about to be sent.
+                    guard::still_there(f, &latest, action)
+                        && (!carded || f.field_digest == latest.field_digest)
+                };
+                // This action was chosen before any new suspicious text appeared, so
+                // discard it. Asking here would approve the text and the old action.
+                // Approved text that came back after an uncarded choice gets a card too.
+                if !same
+                    || guard::injection_region(&latest).is_some()
+                    || (!carded && guard::vouched(&latest))
+                {
+                    // An approval was for the screen on the card. Never carry it over.
+                    ensure!(!matches!(verdict, Verdict::Confirm(_)), Moved.to_string());
+                    return Err(Moved.into());
                 }
-            })?;
-        self.known(&mut latest);
-        let same = if action.target.role == "GrokComposer" {
-            // Feeds and counters can refresh independently of this form. The native
-            // write additionally verifies focus, origin and exact value before Enter.
-            f.window == latest.window
-                && super::grok::composer(f)
-                    .zip(super::grok::composer(&latest))
-                    .is_some_and(|(a, b)| {
-                        a.rect == b.rect
-                            && a.role == b.role
-                            && a.label == b.label
-                            && a.rect == action.target.rect
-                    })
-        } else if visual {
-            latest.identity() == f.identity() && f.matches_visual(&latest)
-        } else {
-            // What was approved includes the text that is about to be sent.
-            guard::still_there(f, &latest, action)
-                && (!carded || f.field_digest == latest.field_digest)
+                let latest = self.check_agent_frame(latest).await?;
+                platform::validate(&latest, action, &engine.lock, self.ticket)?;
+                anyhow::Ok(latest)
+            }
+            .await;
+            if !engine.lock.interrupted(pauses) {
+                break look?;
+            }
+            self.ready().await?;
+            // Grok's procedure has no loop to choose again in, so it looks again here.
+            if approval.is_none() && action.target.role != "GrokComposer" {
+                // Read the same window again: Resume may have moved the focus.
+                let (dev, window) = (engine.device.clone(), f.window.clone());
+                let _ = tokio::task::spawn_blocking(move || dev.focus(&window)).await;
+                return Err(Moved.into());
+            }
         };
-        // This action was chosen before any new suspicious text appeared, so
-        // discard it. Asking here would approve the text and the old action.
-        // Approved text that came back after an uncarded choice gets a card too.
-        if !same
-            || guard::injection_region(&latest).is_some()
-            || (!carded && guard::vouched(&latest))
-        {
-            // An approval was for the screen on the card. Never carry it over.
-            ensure!(!matches!(verdict, Verdict::Confirm(_)), Moved.to_string());
-            return Err(Moved.into());
-        }
-        let latest = self.check_agent_frame(latest).await?;
-        platform::validate(&latest, action, &engine.lock, self.ticket)?;
+        self.check_card_life(approval)?;
         self.check_drive_mode()?;
         f.clocks.safety += elapsed(start);
         // A sent message is looked for against the window just before sending.
@@ -1972,6 +2037,19 @@ mod tests {
         assert!(super::literal_target(goal, 0, &frame).is_none());
         frame.targets = vec![button("Delete")];
         assert!(super::literal_target("Tap the Delete button", 0, &frame).is_none());
+    }
+    #[test]
+    fn a_submitted_type_covers_one_requested_enter_only() {
+        use super::required_actions;
+        let goal = "Type hello and press Enter";
+        assert_eq!(required_actions(goal, 0), 2);
+        assert_eq!(required_actions(goal, 1), 1);
+        assert_eq!(
+            required_actions("Type hello and press Enter then press Enter", 1),
+            2
+        );
+        assert_eq!(required_actions("Type hello and press Tab", 1), 2);
+        assert_eq!(required_actions("Click Next then press Enter", 1), 2);
     }
     #[test]
     fn typed_text_becomes_one_line_so_it_cannot_send_early() {
