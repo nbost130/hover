@@ -865,7 +865,8 @@ async function restartFishVoice(id, next) {
   const previous = state.prefs
   if (!voice.open || voice.id !== id || !fishService(previous.voice)) throw Error('The Fish Audio call has ended.')
   restartingFishVoice = true
-  const muted = voice.muted
+  // A mute still being sent counts: the replacement call must not come up live.
+  let muted = !!(voice.muted || voice.changingMute)
   const setVoice = (from, to) => send('set_fish_voice', { service: previous.voice, previous: from, voice: to })
   const start = async (prefs) => {
     await voice.start(prefs, navigator.platform.includes('Mac'), muted)
@@ -892,6 +893,8 @@ async function restartFishVoice(id, next) {
     if (stopped) {
       try {
         if (voice.open) await voice.end()
+        // The replacement call may have been muted before it failed.
+        muted ||= !!voice.endedMuted
         if (changed) await setVoice(next, previous.fish_voice)
         await refresh()
         await start(state.prefs)
@@ -1774,7 +1777,7 @@ async function init() {
       if (state?.prefs.voice === 'text') return
       e.preventDefault()
       if (floating && voice.open) {
-        if (!voice.interrupt()) protect(null, () => voice.toggleMute())
+        voice.stopSpeaking()
       } else if (main && connected) protect(null, () => send('voice_interrupt'))
       else protect(null, toggleVoice)
     }

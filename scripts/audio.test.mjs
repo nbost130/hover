@@ -4,6 +4,8 @@ import { voiceLine, reviseSpeech, finishSpeech } from '../public/voice-receipts.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
+import { AgentSession } from '@fishaudio/agent-client'
+import { DuplexPeer } from '../public/duplex.js'
 import { Conversation, LiveInput, pcm, TRANSIENT_MS, WARM_MS, LEAD, FADE } from '../public/audio.js'
 
 test('A spoken workflow receipt keeps the playback handoff until the last sample', () => {
@@ -309,12 +311,15 @@ test('Mute stays local during microphone calibration', async () => {
     },
   }
   await voice.toggleMute()
+  await voice.toggleMute()
   assert.equal(requests, 0)
+  // A second press during setup never opens the mic again.
+  assert.equal(voice.muted, true)
   voice.ready = true
   await voice.toggleMute()
-  assert.equal(voice.muted, true)
-  await voice.toggleMute()
   assert.equal(voice.muted, false)
+  await voice.toggleMute()
+  assert.equal(voice.muted, true)
   assert.equal(requests, 2)
 })
 function deferred() {
@@ -802,4 +807,404 @@ test('Store refusals end the live lookup before any challenge, polling or page i
   assert.equal(inspect('', 'Verify you are human').storeDenied, true)
   assert.equal(inspect('', '', 'You do not have permission to access this page.').storeDenied, true)
   assert.equal(inspect('Best Buy', 'Loading products'), null)
+})
+
+// Runs the shipped keydown handler, so Space is tested as the floating bar wires it.
+function pressSpace(voice) {
+  const app = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
+  const handler = app.slice(app.indexOf('let lastEsc = -1000'), app.indexOf('// An automated launch check'))
+  let keydown
+  runInNewContext('(function () {' + handler + ')()', {
+    document: { addEventListener: (_name, listener) => (keydown = listener) },
+    floating: true,
+    main: false,
+    widgetView: 'compact',
+    state: { prefs: { voice: voice.service } },
+    voice,
+    $: () => null,
+    protect: (_button, action) => action(),
+  })
+  keydown({ code: 'Space', key: ' ', isTrusted: true, target: { closest: () => null }, preventDefault() {} })
+}
+function connectedCall(service, muted) {
+  const track = { enabled: !muted, stop() {} }
+  const voice = new Conversation(
+    async () => {},
+    () => {},
+  )
+  Object.assign(voice, { service, muted, open: true, ready: true, id: 'active' })
+  voice.media = { getAudioTracks: () => [track], getTracks: () => [track] }
+  return { voice, track }
+}
+
+test('Space, Stop and an interrupt never open a muted microphone', async () => {
+  const stops = [pressSpace, (voice) => voice.receive({ type: 'requested_stop' })]
+  for (const service of ['gemini', 'gemini4', 'duplex', 'fish', 'fish_realtime']) {
+    for (const stop of stops) {
+      const { voice, track } = connectedCall(service, true)
+      for (let press = 0; press < 3; press++) {
+        stop(voice)
+        assert(voice.muted && !track.enabled, service)
+      }
+      voice.receive({ type: 'interrupt' })
+      assert(voice.muted && !track.enabled, service)
+
+      // Silencing a queued reply leaves the mute alone as well.
+      let playing = true
+      voice.player = { active: () => playing, stop: () => (playing = false) }
+      stop(voice)
+      assert(!playing && voice.muted && !track.enabled, service)
+      await voice.end()
+    }
+  }
+})
+
+test('Space and Stop silence a reply first, then can only mute a live microphone', async () => {
+  for (const stop of [pressSpace, (voice) => voice.receive({ type: 'requested_stop' })]) {
+    const { voice, track } = connectedCall('gemini', false)
+    let playing = true
+    voice.player = { active: () => playing, stop: () => (playing = false) }
+    stop(voice)
+    assert(!playing && !voice.muted && track.enabled)
+    stop(voice)
+    assert(voice.muted && !track.enabled)
+    stop(voice)
+    assert(voice.muted && !track.enabled)
+    await voice.end()
+  }
+})
+
+// A classic Gemini call on the real capture path, with only the browser audio graph faked.
+function geminiHarness(t, missing = []) {
+  const restore = [globalThis.AudioContext, globalThis.AudioWorkletNode]
+  t.after(() => {
+    ;[globalThis.AudioContext, globalThis.AudioWorkletNode] = restore
+  })
+  const clock = { now: 0 }
+  t.mock.method(performance, 'now', () => clock.now)
+  globalThis.AudioContext = class {
+    audioWorklet = { addModule: async () => {} }
+    async resume() {}
+    async close() {}
+    createAnalyser() {
+      return { disconnect() {} }
+    }
+    createMediaStreamSource() {
+      return { connect() {}, disconnect() {} }
+    }
+  }
+  globalThis.AudioWorkletNode = class {
+    port = {}
+    disconnect() {}
+  }
+  const track = { enabled: true, stop() {}, addEventListener() {} }
+  const inputs = [],
+    states = [],
+    asked = []
+  const voice = new Conversation(
+    async (op, data) => {
+      if (op === 'voice_open') return { id: data.id }
+      if (op === 'voice_input') inputs.push(data.kind)
+    },
+    (status) => states.push(status),
+    async ({ audio }) => {
+      const device = audio.deviceId?.exact || ''
+      asked.push(device)
+      if (missing.includes(device)) throw Object.assign(Error(), { name: 'NotFoundError' })
+      return { getAudioTracks: () => [track], getTracks: () => [track] }
+    },
+  )
+  const frame = () => voice.node.port.onmessage({ data: new Int16Array([10]) })
+  return { voice, track, inputs, states, asked, clock, frame }
+}
+
+test('A missing saved microphone starts the default one muted and says so', async (t) => {
+  for (const service of ['gemini', 'gemini4']) {
+    const { voice, track, inputs, states, asked, clock, frame } = geminiHarness(t, ['unplugged'])
+    await voice.start({ voice: service, mic: 'unplugged' })
+    assert.deepEqual(asked, ['unplugged', ''])
+    assert(voice.ready && voice.muted && !track.enabled)
+    assert(states.includes('Saved microphone missing. Default mic muted.'))
+    assert.equal(states.at(-1), 'Muted · default mic')
+    clock.now = WARM_MS
+    frame()
+    voice.receive({ type: 'requested_stop' })
+    voice.receive({ type: 'interrupt' })
+    frame()
+    assert.deepEqual(inputs, [])
+    assert(voice.muted && !track.enabled)
+    // Only the mic control opens it.
+    await voice.toggleMute()
+    frame()
+    assert(!voice.muted && track.enabled)
+    assert.deepEqual(inputs, ['audio'])
+    await voice.end()
+  }
+})
+
+test('A saved microphone that is present still starts live', async (t) => {
+  const { voice, track } = geminiHarness(t)
+  await voice.start({ voice: 'gemini', mic: 'studio' })
+  assert(!voice.muted && track.enabled)
+  await voice.end()
+})
+
+test('Ending a call while the saved microphone is failing never opens the default one', async () => {
+  const asked = []
+  let fail
+  const voice = new Conversation(
+    async () => {},
+    () => {},
+    async ({ audio }) => {
+      asked.push(audio.deviceId?.exact || '')
+      // A second request means the default mic was opened after the call ended.
+      if (!audio.deviceId) return trackFixture()
+      return new Promise((_resolve, reject) => (fail = reject))
+    },
+  )
+  const opening = voice.start({ voice: 'gemini', mic: 'unplugged' })
+  await voice.end()
+  fail(Object.assign(Error(), { name: 'NotFoundError' }))
+  await opening
+  assert.deepEqual(asked, ['unplugged'])
+})
+
+test('A late default microphone for an ended call is released and cannot mute the next call', async () => {
+  const media = trackFixture()
+  let deliver, asking
+  const asked = new Promise((resolve) => (asking = resolve))
+  const voice = new Conversation(
+    async () => {},
+    () => {},
+    async ({ audio }) => {
+      if (audio.deviceId) throw Object.assign(Error(), { name: 'NotFoundError' })
+      asking()
+      return new Promise((resolve) => (deliver = resolve))
+    },
+  )
+  const opening = voice.start({ voice: 'gemini', mic: 'unplugged' })
+  await asked
+  await voice.end()
+  voice.muted = false
+  deliver(media)
+  await opening
+  assert.equal(media.track.stops, 1)
+  assert.equal(voice.muted, false)
+})
+
+test('A processing constraint failure never switches to another mic', async () => {
+  let attempts = 0
+  const voice = new Conversation(
+    async () => {},
+    () => {},
+    async () => {
+      attempts++
+      throw Object.assign(Error(), { name: 'OverconstrainedError', constraint: 'echoCancellation' })
+    },
+  )
+  await assert.rejects(voice.start({ voice: 'gemini', mic: 'studio', direct_mic: true }))
+  assert.equal(attempts, 1)
+})
+
+test('Gemini Live keeps hearing the mic during playback so the user can talk over a reply', async (t) => {
+  for (const service of ['gemini', 'gemini4']) {
+    const { voice, inputs, clock, frame } = geminiHarness(t)
+    await voice.start({ voice: service })
+    clock.now = WARM_MS
+    let playing = true
+    voice.player = { active: () => playing, stop: () => (playing = false), push() {} }
+    voice.receive({ type: 'audio', data: 'reply' })
+    frame()
+    voice.workflowReceipt = {}
+    frame()
+    assert.deepEqual(inputs, ['audio', 'audio'])
+    voice.receive({ type: 'turn' })
+    voice.receive({ type: 'text', role: 'user', text: 'Stop there' })
+    assert(!playing && !voice.muted)
+    await voice.end()
+  }
+})
+
+test('A mute pressed while a Gemini call is calibrating brings it up muted', async (t) => {
+  for (const service of ['gemini', 'gemini4']) {
+    for (const when of ['before joining', 'after joining']) {
+      const { voice, track, inputs, states, clock, frame } = geminiHarness(t)
+      const opening = voice.start({ voice: service })
+      if (when === 'after joining') await opening
+      else while (!voice.node) await new Promise((resolve) => setImmediate(resolve))
+      assert(!voice.ready)
+      await voice.toggleMute()
+      await opening
+      assert(voice.ready && voice.muted && !track.enabled, service + ' ' + when)
+      assert.equal(states.at(-1), 'Muted')
+      clock.now = WARM_MS
+      frame()
+      assert.deepEqual(inputs, [])
+      await voice.toggleMute()
+      frame()
+      assert(!voice.muted && track.enabled)
+      assert.deepEqual(inputs, ['audio'])
+      await voice.end()
+    }
+  }
+})
+
+// A Fish call on the real start path, with only the provider SDK and browser audio faked.
+function fishHarness(t, { missing = [], unmuting } = {}) {
+  const restore = [globalThis.AudioContext, globalThis.MediaStream]
+  t.after(() => {
+    ;[globalThis.AudioContext, globalThis.MediaStream] = restore
+  })
+  globalThis.AudioContext = class {
+    async resume() {}
+    async close() {}
+    createMediaStreamSource() {
+      return { connect() {}, disconnect() {} }
+    }
+  }
+  globalThis.MediaStream = class {}
+  const track = { enabled: true, readyState: 'live', stop() {}, addEventListener() {} }
+  const sent = []
+  const room = { localParticipant: { async publishTrack() {} }, remoteParticipants: new Map(), on() {}, off() {} }
+  t.mock.method(AgentSession, 'start', async () => ({
+    getRoom: () => room,
+    // Like LiveKit, the SDK's mute state drives the track.
+    async setMicMuted(muted) {
+      sent.push(muted)
+      if (!muted) await unmuting?.()
+      track.enabled = !muted
+    },
+    getInputVolume: () => 0,
+    getOutputVolume: () => 0,
+    async end() {},
+  }))
+  const voice = new Conversation(
+    async (op, data) => ({ id: data.id, token: 'token' }),
+    () => {},
+    async ({ audio }) => {
+      if (missing.includes(audio.deviceId?.exact)) throw Object.assign(Error(), { name: 'NotFoundError' })
+      return { getAudioTracks: () => [track], getTracks: () => [track] }
+    },
+  )
+  voice.observeInput = () => {}
+  // A failed assertion must not leave the meter timer running.
+  t.after(() => voice.end())
+  return { voice, track, sent }
+}
+
+function duplexHarness(t, { missing = [], starting } = {}) {
+  t.mock.method(DuplexPeer.prototype, 'start', async () => starting?.())
+  const track = { enabled: true, stop() {}, addEventListener() {} }
+  const voice = new Conversation(
+    async (op, data) => ({ id: data.id }),
+    () => {},
+    async ({ audio }) => {
+      if (missing.includes(audio.deviceId?.exact)) throw Object.assign(Error(), { name: 'NotFoundError' })
+      return { getAudioTracks: () => [track], getTracks: () => [track] }
+    },
+  )
+  t.after(() => voice.end())
+  return { voice, track }
+}
+
+test('A mute pressed while a Fish call is calibrating brings it up muted', async (t) => {
+  const { voice, track, sent } = fishHarness(t)
+  const opening = voice.start({ voice: 'fish' })
+  await voice.toggleMute()
+  await opening
+  assert(voice.ready && voice.muted && !track.enabled)
+  assert.deepEqual(sent, [true])
+  await voice.end()
+})
+
+test('A mute pressed while Fish is publishing the mic is not undone by the pending unmute', async (t) => {
+  let voice
+  const harness = fishHarness(t, { unmuting: () => voice.toggleMute() })
+  voice = harness.voice
+  await voice.start({ voice: 'fish' })
+  assert(voice.ready && voice.muted && !harness.track.enabled)
+  assert.deepEqual(harness.sent, [false, true])
+  await voice.end()
+})
+
+test('A mute pressed while a Duplex call is calibrating brings it up muted', async (t) => {
+  let voice
+  const harness = duplexHarness(t, { starting: () => voice.toggleMute() })
+  voice = harness.voice
+  await voice.start({ voice: 'duplex' })
+  assert(voice.ready && voice.muted && !harness.track.enabled)
+  assert(!voice.duplex.mic.enabled)
+  await voice.end()
+})
+
+test('A missing saved microphone starts Fish and Duplex muted too', async (t) => {
+  for (const [service, harness] of [
+    ['fish', fishHarness],
+    ['duplex', duplexHarness],
+  ]) {
+    const { voice, track } = harness(t, { missing: ['unplugged'] })
+    await voice.start({ voice: service, mic: 'unplugged' })
+    assert(voice.ready && voice.muted && !track.enabled, service)
+    await voice.end()
+  }
+})
+
+// Runs the shipped Fish voice switch against a real Conversation.
+function switchFishVoice(voice, start) {
+  const app = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
+  const source = app.slice(app.indexOf('let restartingFishVoice'), app.indexOf('async function toggleVoice'))
+  const starts = []
+  voice.start = async (_prefs, _nativeMic, muted) => {
+    starts.push(muted)
+    voice.open = true
+    voice.muted = muted
+    await start?.(starts.length)
+    voice.ready = true
+  }
+  const restart = runInNewContext(source + '; restartFishVoice', {
+    voice,
+    state: { prefs: { voice: 'fish', fish_voice: 'old' } },
+    navigator: { platform: 'MacIntel' },
+    fishService: () => true,
+    send: async () => {},
+    refresh: async () => {},
+    renderStatus: () => {},
+    notify: () => {},
+  })
+  return { starts, done: restart(voice.id, 'new') }
+}
+
+test('Switching Fish voice keeps a mute that is still being sent', async () => {
+  const { voice } = connectedCall('fish', false)
+  const pending = deferred()
+  voice.fish = { setMicMuted: () => pending.promise, async end() {} }
+  const muting = voice.toggleMute()
+  assert(!voice.muted && voice.changingMute)
+  const { starts, done } = switchFishVoice(voice)
+  await done
+  assert.deepEqual(starts, [true])
+  pending.resolve()
+  await muting
+  await voice.end()
+})
+
+test('A mute pressed on a replacement Fish call survives falling back to the old voice', async () => {
+  const { voice } = connectedCall('fish', false)
+  const { starts, done } = switchFishVoice(voice, async (attempt) => {
+    if (attempt > 1) return
+    await voice.toggleMute()
+    await voice.end()
+    throw Error('Voice setup timed out')
+  })
+  await assert.rejects(done, /Voice setup timed out/)
+  assert.deepEqual(starts, [false, true])
+  await voice.end()
+})
+
+test('Switching Fish voice leaves a live mic live', async () => {
+  const { voice } = connectedCall('fish', false)
+  const { starts, done } = switchFishVoice(voice)
+  await done
+  assert.deepEqual(starts, [false])
+  await voice.end()
 })
