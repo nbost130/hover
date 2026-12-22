@@ -163,6 +163,33 @@ pub fn direct_shortcut(input: &str) -> Option<DirectShortcut> {
         _ => None,
     }
 }
+/// What to tell the user when the shortcut they should have could not be
+/// registered. `got` is the one that works instead, if any did.
+pub fn shortcut_notice(wanted: &str, got: Option<&str>, mac: bool) -> Option<String> {
+    let name = |key: &str| {
+        if mac {
+            key.replace("Alt+", "Option+")
+        } else {
+            key.to_owned()
+        }
+    };
+    if got == Some(wanted) {
+        return None;
+    }
+    // The bar shows one line and cuts off the rest, so what to do comes first.
+    Some(match got {
+        Some(key) => format!(
+            "Press {} to open Hover. Couldn’t set up {}, most likely because another app is using it.",
+            name(key),
+            name(wanted)
+        ),
+        None => format!(
+            "Open Hover from the {} icon. No shortcut could be set up, not even {}.",
+            if mac { "menu bar" } else { "tray" },
+            name(wanted)
+        ),
+    })
+}
 /// Normalize only leading conversational phrases. Preserve the original
 /// spelling and case of the artwork prompt or headline.
 pub(crate) fn command(input: &str) -> &str {
@@ -537,5 +564,17 @@ mod procedure_tests {
             Control::from_request("this picture's too dark, can you brighten it up a bit?"),
             Some(Control::ColorGrade { delta: 14, .. })
         ));
+    }
+
+    #[test]
+    fn a_replaced_shortcut_is_named_and_explained() {
+        assert_eq!(shortcut_notice("Alt+Space", Some("Alt+Space"), true), None);
+        let moved = shortcut_notice("Alt+Space", Some("Alt+Shift+Space"), true).unwrap();
+        assert!(moved.contains("Couldn’t set up Option+Space"), "{moved}");
+        assert!(moved.contains("another app"), "{moved}");
+        assert!(moved.starts_with("Press Option+Shift+Space"), "{moved}");
+        let none = shortcut_notice("Ctrl+Alt+Space", None, false).unwrap();
+        assert!(none.contains("Ctrl+Alt+Space"), "{none}");
+        assert!(none.starts_with("Open Hover from the tray icon"), "{none}");
     }
 }
