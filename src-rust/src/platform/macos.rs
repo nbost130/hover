@@ -1145,3 +1145,21 @@ impl DesktopDriver for Native {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern "C" {
+        fn rd_field_value(text: *const c_char) -> *mut c_char;
+    }
+    #[test]
+    fn a_text_box_value_is_collected_whole() {
+        let collected = |value: &str| {
+            let value = CString::new(value).unwrap();
+            decode::<Vec<String>>(unsafe { rd_field_value(value.as_ptr()) }).unwrap()
+        };
+        let long = format!("{} end\n", "draft ".repeat(1000));
+        assert_eq!(collected(&long), std::slice::from_ref(&long));
+        assert_eq!(collected(" \n "), [""]);
+    }
+}

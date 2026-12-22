@@ -513,7 +513,7 @@ pub(super) fn walk<T: Tree>(
         match k {
             Kind::Password => {}
             Kind::Field if inside && usable => {
-                scan.field_values.push(short(&text, 1600));
+                scan.field_values.push(text.clone());
                 scan.fields.push(Field {
                     rect,
                     node: facts.node,
