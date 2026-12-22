@@ -115,6 +115,8 @@ pub struct Cleared {
     pub redacted: bool,
     /// The user also accepted Decision 2's score, which names no text.
     pub score: bool,
+    /// The page this window last showed, unmasked. A score is for that page.
+    pub place: String,
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(default)]

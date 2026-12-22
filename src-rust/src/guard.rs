@@ -455,6 +455,21 @@ pub fn suspicions(f: &Frame) -> Vec<Suspicion> {
 pub fn injection_region(f: &Frame) -> Option<Rect> {
     suspicions(f).first().map(|s| s.rect)
 }
+/// The window still shows suspicious text the user agreed to read, or carries
+/// a Decision 2 score they accepted. Text that has gone no longer counts.
+pub fn vouched(f: &Frame) -> bool {
+    if f.cleared.score {
+        return true;
+    }
+    if f.cleared.passages.is_empty() && f.cleared.masked.is_empty() {
+        return false;
+    }
+    let mut bare = f.clone();
+    bare.jpeg.clear();
+    bare.cleared.passages.clear();
+    bare.cleared.masked.clear();
+    !suspicions(&bare).is_empty()
+}
 /// Text without its running clocks, so "Working for 5s" and "Working for 9s"
 /// read the same. Every other number still counts: invoice 12 is not 13, and
 /// in a line with money in it "$5m" is not five minutes.
@@ -857,6 +872,12 @@ pub fn judge_with(
     // The saved choice replaces local confirmation only. All validation,
     // protected targets and ambiguity checks above still run for every step.
     if mode.bypasses_review(origin) {
+        // A yes to reading suspicious text was not a yes to acting on it.
+        if vouched(f) {
+            return Confirm(
+                "This window shows text that resembles instructions to an AI. You approved reading it, so check each step here".into(),
+            );
+        }
         return Allow;
     }
     if p.model == crate::decision::FALLBACK_MODEL {

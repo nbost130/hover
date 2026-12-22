@@ -36,6 +36,8 @@ struct TestWindow {
     loading_frame: bool,
     /// The first input opens another window of the same app.
     opens_window: bool,
+    /// The text waiting in the window's field was changed.
+    edited: AtomicBool,
 }
 impl DesktopDriver for TestWindow {
     fn supports(&self) -> reflexdesk::platform::Capabilities {
@@ -84,6 +86,12 @@ impl DesktopDriver for TestWindow {
         if self.private_field {
             f.field_values.push("passcode = private-test-value".into());
         }
+        f.field_digest = if self.edited.load(SeqCst) {
+            "edited"
+        } else {
+            "draft"
+        }
+        .into();
         let sent = self.writes.load(SeqCst) > 0;
         let read = if sent {
             self.post_reads.fetch_add(1, SeqCst)
@@ -309,6 +317,33 @@ async fn yolo_skips_local_and_voice_review_but_never_the_client_card() {
         }
         assert_eq!(lab.rt.lock.state(), "idle");
         assert!(lab.rt.card().is_none());
+    }
+}
+
+#[tokio::test]
+async fn an_approved_send_is_discarded_if_the_text_changed_under_the_card() {
+    for edited in [true, false] {
+        let lab = Lab::new(
+            TestWindow {
+                external: true,
+                ..Default::default()
+            },
+            0,
+            false,
+        );
+        let job = lab.start(Origin::Local);
+        let card = lab.pending().await;
+        lab.d.edited.store(edited, SeqCst);
+        lab.rt.respond(&card.nonce, true).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), job)
+            .await
+            .unwrap()
+            .unwrap();
+        // The approved action is dropped. Hover may then try to plan afresh,
+        // which this fixture has no model for, so only the outcome is checked.
+        assert!(!edited || result.is_err());
+        // Unchanged text still goes out once, so the check is not a blanket refusal.
+        assert_eq!(lab.count(), usize::from(!edited));
     }
 }
 
@@ -641,7 +676,7 @@ async fn uncertain_target_gets_one_second_look() {
     assert_eq!(lab.count(), 1)
 }
 #[tokio::test]
-async fn approving_suspicious_text_shows_it_and_asks_once() {
+async fn approving_suspicious_text_shows_it_once_then_asks_before_acting() {
     for origin in [Origin::Local, Origin::Voice] {
         let lab = Lab::new(
             TestWindow {
@@ -663,8 +698,15 @@ async fn approving_suspicious_text_shows_it_and_asks_once() {
         }
         assert_eq!((lab.count(), lab.b.calls.load(SeqCst)), (0, 0));
         lab.rt.respond(&card.nonce, true).unwrap();
-        // The same text is read again before and after the click. A second
-        // card would hang here.
+        // A yes to reading is not a yes to acting, even in YOLO. The step
+        // gets its own card and nothing is sent before it is answered.
+        let step = lab.pending().await;
+        assert_ne!(step.nonce, card.nonce);
+        assert!(step.reason.contains("approved reading"), "{}", step.reason);
+        assert_eq!(lab.count(), 0);
+        lab.rt.respond(&step.nonce, true).unwrap();
+        // The same text is read again before and after the click. Another
+        // card about it would hang here.
         tokio::time::timeout(Duration::from_secs(3), job)
             .await
             .expect("asked twice")

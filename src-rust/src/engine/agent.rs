@@ -562,6 +562,11 @@ impl Run<'_> {
                 expected = Some(front);
                 if apps.is_empty() {
                     apps.insert(front.0);
+                } else if !apps.contains(&front.0) && !names_app(goal, &f.window.app) {
+                    // Another app took the front by itself. Nothing in it
+                    // reaches a model or receives input until the user agrees.
+                    self.ask_app(&f.window).await?;
+                    apps.insert(front.0);
                 }
                 // A slow message can appear a few looks later.
                 if unresolved.as_ref().is_some_and(|wait| {
@@ -1413,6 +1418,35 @@ impl Run<'_> {
         .then_some(seen.jpeg)
     }
     /// Ask before one step, whatever the approval setting is.
+    async fn ask_app(&mut self, window: &WindowInfo) -> Result<()> {
+        let app = self.engine.secrets().redactor.display(&window.app);
+        let label = format!("Carry on in {}?", short(&app, 40));
+        let reason = "This is a different app from the one this task started in. Nothing in it has been shown to a model yet.";
+        self.log("review", &label, reason, None, None, Some(window.bounds))?;
+        self.ready().await?;
+        let waiting = Instant::now();
+        self.review(Review {
+            nonce: Uuid::new_v4().to_string(),
+            req_id: self.id.clone(),
+            label,
+            context: short(&app, 360),
+            reason: reason.into(),
+            details: String::new(),
+            probability: 0.,
+            rect: window.bounds,
+            expires: review_expiry(),
+        })
+        .await?;
+        if let Some(t) = self.tick.as_mut() {
+            *t += waiting.elapsed()
+        }
+        // The card took focus. Give it back to the window being read.
+        if window.id > 0 {
+            let (dev, window) = (self.engine.device.clone(), window.clone());
+            let _ = tokio::task::spawn_blocking(move || dev.focus(&window)).await;
+        }
+        Ok(())
+    }
     pub(super) async fn ask_first(
         &mut self,
         c: &Session<'_>,

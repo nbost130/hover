@@ -2883,13 +2883,20 @@ impl Run<'_> {
         false
     }
     /// Copy this task's approvals onto a screen that was just read.
-    fn known(&self, f: &mut Frame) {
+    fn known(&mut self, f: &mut Frame) {
         let redacted = f.cleared.redacted;
-        f.cleared = self
-            .cleared
-            .get(&(f.window.pid, f.window.id))
-            .cloned()
-            .unwrap_or_default();
+        let key = (f.window.pid, f.window.id);
+        // A score names no text, so it covers only the page it was accepted
+        // on. A masked copy has a masked title, so only a raw read can tell.
+        if !redacted {
+            let here = guard::place(f);
+            let seen = self.cleared.entry(key).or_default();
+            if seen.place != here {
+                seen.score = false;
+                seen.place = here;
+            }
+        }
+        f.cleared = self.cleared.get(&key).cloned().unwrap_or_default();
         f.cleared.redacted = redacted;
     }
     /// Nothing on a screen reaches a model while it holds text that resembles
@@ -2980,7 +2987,7 @@ impl Run<'_> {
         Ok(f)
     }
     /// Decision 2 scores a whole screen and names no text, so ask about the
-    /// window, once per task.
+    /// window, once per page. `known` withdraws the yes when the page changes.
     async fn clear_score(&mut self, window: &WindowInfo, score: f64) -> Result<()> {
         let key = (window.pid, window.id);
         if self.cleared.get(&key).is_some_and(|c| c.score) {
@@ -3848,9 +3855,12 @@ impl Run<'_> {
                     .observe(matches!(action.target.role.as_str(), "grid" | "ocr"))
                     .await?;
                 self.known(&mut latest);
+                // What was approved includes the text that is about to be sent.
                 let same = original == latest.identity()
                     || (!matches!(action.target.role.as_str(), "grid" | "ocr")
-                        && guard::still_there(&before, &latest, &action));
+                        && guard::still_there(&before, &latest, &action)
+                        && (!matches!(verdict, Verdict::Confirm(_))
+                            || before.field_digest == latest.field_digest));
                 ensure!(
                     same && guard::injection_region(&latest).is_none(),
                     "Screen changed. Discarded the action."
@@ -4131,6 +4141,45 @@ impl Run<'_> {
 #[cfg(test)]
 mod asset_tests {
     use super::*;
+    #[test]
+    fn an_accepted_score_covers_one_page_and_is_not_restored() {
+        let temp = tempfile::tempdir().unwrap();
+        let rt = Runtime::new(
+            temp.path().into(),
+            Arc::new(platform::Native),
+            Keys::default(),
+            Prefs::default(),
+            Arc::new(Network),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+        let mut run = rt.reader(None).unwrap();
+        let page = |title: &str| Frame {
+            window: WindowInfo {
+                pid: 1,
+                id: 2,
+                title: title.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut first = page("Inbox");
+        run.known(&mut first);
+        run.cleared.get_mut(&(1, 2)).unwrap().score = true;
+        run.known(&mut first);
+        assert!(first.cleared.score);
+        // A masked copy has a masked title. It must not look like a new page.
+        let mut masked = page("[hidden]");
+        masked.cleared.redacted = true;
+        run.known(&mut masked);
+        assert!(masked.cleared.score && masked.cleared.redacted);
+        // The same window on another page asks again, and going back does too.
+        let mut second = page("Offer");
+        run.known(&mut second);
+        assert!(!second.cleared.score);
+        run.known(&mut first);
+        assert!(!first.cleared.score);
+    }
     #[tokio::test]
     async fn voice_answers_target_only_the_current_reading_card() {
         let temp = tempfile::tempdir().unwrap();

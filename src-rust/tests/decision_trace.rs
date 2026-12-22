@@ -429,6 +429,20 @@ async fn decision_two_is_asked_before_every_click_and_failures_never_weaken_revi
         assert_eq!(lab.count("executor"), 0);
         rt.respond(&card.nonce, allow).unwrap();
         if allow {
+            // Accepting the score lets Hover read on. The click still gets
+            // its own card, and the score is not asked about again.
+            let mut step = None;
+            for _ in 0..800 {
+                step = rt.card().filter(|c| c.nonce != card.nonce);
+                if step.is_some() {
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+            let step = step.expect("clicked without asking after a high score");
+            assert!(step.reason.contains("approved reading"), "{}", step.reason);
+            assert_eq!(lab.count("dispatch"), 0);
+            rt.respond(&step.nonce, true).unwrap();
             for _ in 0..800 {
                 assert!(rt.card().is_none(), "asked twice");
                 if lab.count("dispatch") > 0 {

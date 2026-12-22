@@ -2264,6 +2264,9 @@ async fn typing_in_an_app_that_took_the_front_by_itself_needs_a_yes() {
     }
     let card = card.expect("typed into another app without asking");
     assert!(card.reason.contains("different app"), "{}", card.reason);
+    // The card comes before the planner is shown the other app's window.
+    assert!(card.label.contains("Mail"), "{}", card.label);
+    assert_eq!(lab.screens().len(), 1);
     lab.rt.respond(&card.nonce, false).unwrap();
     assert!(job.await.unwrap().is_err());
     assert_eq!(lab.clicks(), 1);
@@ -2494,9 +2497,22 @@ async fn untrusted_or_protected_views_never_reach_the_planner() {
     let job = lab.start(GOAL, Origin::Voice);
     let card = lab.review().await;
     lab.rt.respond(&card.nonce, true).unwrap();
+    // Reading was approved, acting was not. YOLO still asks about the step.
+    let mut step = None;
+    for _ in 0..400 {
+        step = lab.rt.card().filter(|c| c.nonce != card.nonce);
+        if step.is_some() {
+            break;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    let step = step.expect("clicked without asking after suspicious text was read");
+    assert!(step.reason.contains("approved reading"), "{}", step.reason);
+    assert_eq!(lab.clicks(), 0);
+    lab.rt.respond(&step.nonce, true).unwrap();
     tokio::time::timeout(Duration::from_secs(4), job)
         .await
-        .expect("asked twice")
+        .expect("asked about the same text twice")
         .unwrap()
         .unwrap();
     assert_eq!(lab.clicks(), 1);
