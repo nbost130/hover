@@ -100,6 +100,31 @@ fn access_error(name: &str, error: &anyhow::Error) -> Option<(&'static str, &'st
                 "chrome_unverified",
                 "Hover could not verify the closure. Check the tabs and any unsaved changes before retrying.",
             )),
+            "Approval timed out" | "Approval expired. Repeat the task." => Some((
+                "approval_expired",
+                "The approval card in Hover expired, so that step was not sent. Tell the user, and try again only if they ask.",
+            )),
+            "Action cancelled" => Some((
+                "approval_declined",
+                "The user chose Cancel on Hover's approval card, so that step was not sent. Do not retry unless the user asks.",
+            )),
+            // Stop, and most declined cards: Cancel ends the run, which usually
+            // reports before the waiting step can say "Action cancelled".
+            "Stopped" => Some((
+                "cancelled",
+                "The user stopped or cancelled this task. Do not retry or continue it unless the user asks.",
+            )),
+            "Input sent once. No stable change verified."
+            | "Input sent once. I couldn’t confirm a change and won’t repeat it."
+            | "Action sent once. Check its result." => Some((
+                "input_unconfirmed",
+                "Hover sent one input but could not confirm the result. Do not repeat it or claim it worked. Check the window with inspect_screen and tell the user what you see.",
+            )),
+            // The sentence names the requested app or page, so match its start.
+            other if other.starts_with("Task unfinished. I requested ") => Some((
+                "open_unconfirmed",
+                "Hover asked for an app or page to open but could not confirm it, so the remaining steps did not run. Check with inspect_screen before continuing.",
+            )),
             _ => None,
         };
         if reason.is_some() {
@@ -1088,6 +1113,19 @@ mod tests {
                 "Bring the Chrome window with the named tab to the front.",
                 "chrome_tab",
             ),
+            ("Approval timed out", "approval_expired"),
+            ("Approval expired. Repeat the task.", "approval_expired"),
+            ("Action cancelled", "approval_declined"),
+            ("Stopped", "cancelled"),
+            (
+                "Input sent once. No stable change verified.",
+                "input_unconfirmed",
+            ),
+            (
+                "Input sent once. I couldn’t confirm a change and won’t repeat it.",
+                "input_unconfirmed",
+            ),
+            ("Action sent once. Check its result.", "input_unconfirmed"),
         ] {
             assert_eq!(
                 receipt("run_desktop_task", &Err(anyhow::anyhow!(message))),
@@ -1096,6 +1134,13 @@ mod tests {
             let unexpected = anyhow::anyhow!("{message} private fixture detail");
             assert!(access_error("run_desktop_task", &unexpected).is_none());
         }
+        // This message names what was requested. Only the fixed sentence leaves.
+        let unopened = anyhow::anyhow!(
+            "Task unfinished. I requested private.example but couldn’t confirm the destination, so the remaining steps did not run."
+        );
+        let (code, instruction) = access_error("run_desktop_task", &unopened).unwrap();
+        assert_eq!(code, "open_unconfirmed");
+        assert!(!instruction.contains("private.example"));
         let private = anyhow::anyhow!("A private window blocked the operation");
         assert_eq!(receipt("run_desktop_task", &Err(private)), "stopped");
         let unsupported = anyhow::anyhow!("Screen capture unavailable");
