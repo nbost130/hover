@@ -74,7 +74,8 @@ impl Workflow {
 
     pub(crate) fn planner_hint(&self, redactor: &Redactor) -> WorkflowHint {
         WorkflowHint {
-            name: hint(&self.name, redactor, 100),
+            // Older saved names can still hold dictated text.
+            name: short(&trigger(&self.name, redactor), 100),
             steps: self
                 .steps
                 .iter()
@@ -544,6 +545,13 @@ mod tests {
             steps: Vec::new(),
             follow_up: Vec::new(),
         };
+        let old = Workflow {
+            name: "Open Notes and type private words".into(),
+            ..saved.clone()
+        };
+        let told = old.planner_hint(&redactor).name;
+        assert!(!told.contains("private"), "{told}");
+        assert_eq!(saved.planner_hint(&redactor).name, saved.name);
         assert!(matched(&trigger("Type see you soon in Slack", &redactor), &[saved]).is_some());
         assert_eq!(
             trigger("Open https://sample.example/private?name=Draft", &redactor),
