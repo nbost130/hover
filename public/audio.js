@@ -578,6 +578,7 @@ export class Conversation {
     this.open = false
     this.epoch++
     this.ready = false
+    this.endedMuted = !!(this.muted || this.changingMute)
     this.muted = false
     this.changingMute = false
     const id = this.id

@@ -1148,3 +1148,63 @@ test('A missing saved microphone starts Fish and Duplex muted too', async (t) =>
     await voice.end()
   }
 })
+
+// Runs the shipped Fish voice switch against a real Conversation.
+function switchFishVoice(voice, start) {
+  const app = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
+  const source = app.slice(app.indexOf('let restartingFishVoice'), app.indexOf('async function toggleVoice'))
+  const starts = []
+  voice.start = async (_prefs, _nativeMic, muted) => {
+    starts.push(muted)
+    voice.open = true
+    voice.muted = muted
+    await start?.(starts.length)
+    voice.ready = true
+  }
+  const restart = runInNewContext(source + '; restartFishVoice', {
+    voice,
+    state: { prefs: { voice: 'fish', fish_voice: 'old' } },
+    navigator: { platform: 'MacIntel' },
+    fishService: () => true,
+    send: async () => {},
+    refresh: async () => {},
+    renderStatus: () => {},
+    notify: () => {},
+  })
+  return { starts, done: restart(voice.id, 'new') }
+}
+
+test('Switching Fish voice keeps a mute that is still being sent', async () => {
+  const { voice } = connectedCall('fish', false)
+  const pending = deferred()
+  voice.fish = { setMicMuted: () => pending.promise, async end() {} }
+  const muting = voice.toggleMute()
+  assert(!voice.muted && voice.changingMute)
+  const { starts, done } = switchFishVoice(voice)
+  await done
+  assert.deepEqual(starts, [true])
+  pending.resolve()
+  await muting
+  await voice.end()
+})
+
+test('A mute pressed on a replacement Fish call survives falling back to the old voice', async () => {
+  const { voice } = connectedCall('fish', false)
+  const { starts, done } = switchFishVoice(voice, async (attempt) => {
+    if (attempt > 1) return
+    await voice.toggleMute()
+    await voice.end()
+    throw Error('Voice setup timed out')
+  })
+  await assert.rejects(done, /Voice setup timed out/)
+  assert.deepEqual(starts, [false, true])
+  await voice.end()
+})
+
+test('Switching Fish voice leaves a live mic live', async () => {
+  const { voice } = connectedCall('fish', false)
+  const { starts, done } = switchFishVoice(voice)
+  await done
+  assert.deepEqual(starts, [false])
+  await voice.end()
+})
