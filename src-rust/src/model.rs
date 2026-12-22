@@ -75,6 +75,8 @@ pub struct Target {
     pub rect: Rect,
     pub editable: bool,
     pub protected: bool,
+    /// The label is nearby text, not a name the control gives itself.
+    pub borrowed: bool,
 }
 impl Target {
     pub fn is_button_or_link(&self) -> bool {
