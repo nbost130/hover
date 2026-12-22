@@ -179,7 +179,7 @@ struct Desktop {
     phone: tokio::sync::Mutex<Option<crate::phone::Server>>,
     receipts: Mutex<HashMap<String, (String, oneshot::Sender<bool>)>>,
     shortcut: Mutex<String>,
-    /// Why `shortcut` is not the one asked for. The widget says it at start.
+    /// Why `shortcut` is not the one asked for. The widget says it once shown.
     shortcut_notice: Option<String>,
     setup: tokio::sync::Mutex<()>,
     fish_voice_change: tokio::sync::Mutex<()>,
@@ -202,6 +202,9 @@ fn show(app: &AppHandle, name: &str, focus: bool) {
         let _ = w.show();
         if focus {
             let _ = w.set_focus();
+        } else if name == "widget" {
+            // A reveal with focus sends its own event once the view is set.
+            send(app, "widget", "shown", &json!({}));
         }
     }
 }
@@ -1025,6 +1028,9 @@ impl Desktop {
                 let mut v = rt.snapshot();
                 v["shortcut"] = json!(*self.shortcut.lock().unwrap());
                 v["shortcut_notice"] = json!(self.shortcut_notice);
+                v["widget_visible"] = json!(app
+                    .get_webview_window("widget")
+                    .is_some_and(|w| w.is_visible().unwrap_or(false)));
                 v["widget_width"] = json!(place(app).width.unwrap_or(BAR.0 as u64).clamp(316, 640));
                 v["native_glass"] = json!(cfg!(target_os = "macos"));
                 v["wayland"] = json!(wayland());

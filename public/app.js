@@ -1,5 +1,5 @@
 import { holdToTalk } from './hold-to-talk.js'
-import { desktopAccess, accessPrompt, desktopHint } from './access.js'
+import { desktopAccess, accessPrompt, desktopHint, heldNotice } from './access.js'
 import { widgetGesture } from './widget.js'
 import { fishService, voiceControls } from './voice-controls.js'
 import { invoke } from '@tauri-apps/api/core'
@@ -44,6 +44,7 @@ document.body.dataset.surface = surface
 $('#app').innerHTML = surfaces[surface]()
 const send = (op, data = {}) => invoke('control', { op, data })
 if (!main && !floating) send('appearance').then(applyTheme, () => {})
+let sayShortcutNotice = () => {}
 let noticeTimer,
   ui,
   state,
@@ -1336,6 +1337,10 @@ function event(kind, payload) {
     case 'widget_key':
       clearTimeout(restTimer)
       break
+    case 'shown':
+      // The widget came up without taking focus.
+      sayShortcutNotice(true, widgetView)
+      break
     case 'focus':
       if (!floating) break
       clearTimeout(restTimer)
@@ -1348,6 +1353,7 @@ function event(kind, payload) {
         else compose()
         focusCommand()
       }
+      sayShortcutNotice(true, widgetView)
       break
     case 'voice_workspace_closed':
       if (main) ui?.tab('session')
@@ -1587,7 +1593,8 @@ async function init() {
     })
     compose()
     // Said after the first view is set, which clears any earlier notice.
-    if (state.shortcut_notice) notify(state.shortcut_notice, true)
+    sayShortcutNotice = heldNotice(state.shortcut_notice, (text) => notify(text, true))
+    sayShortcutNotice(state.widget_visible, widgetView)
   }
   $('#composer').onsubmit = (e) => {
     e.preventDefault()

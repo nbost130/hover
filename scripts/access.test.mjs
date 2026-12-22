@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { accessPrompt, desktopAccess, desktopHint } from '../public/access.js'
+import { accessPrompt, desktopAccess, desktopHint, heldNotice } from '../public/access.js'
 
 const state = (permissions, screen = true) => ({
   permissions,
@@ -67,4 +67,17 @@ test('Desktop help recognizes local stop reasons and keeps untrusted text out of
   assert.match(desktopHint('Input sent once. No stable change verified.'), /may have worked/)
   assert.match(desktopHint('Action sent once. Check its result.'), /may have worked/)
   assert.equal(desktopHint('constructor'), '')
+})
+
+test('A startup notice waits for a visible widget with room for it, and is said once', () => {
+  const said = []
+  const say = heldNotice('Press Option+Shift+Space', (text) => said.push(text))
+  say(false, 'compose')
+  say(true, 'compact')
+  assert.deepEqual(said, [])
+  say(true, 'compose')
+  say(true, 'compose')
+  assert.deepEqual(said, ['Press Option+Shift+Space'])
+  heldNotice(null, (text) => said.push(text))(true, 'compose')
+  assert.equal(said.length, 1)
 })

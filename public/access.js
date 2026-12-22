@@ -86,3 +86,13 @@ export function desktopHint(message) {
       return ''
   }
 }
+
+// A notice for a widget that may still be hidden. It is said once, the first
+// time the widget is on screen in a view with room for it.
+export function heldNotice(message, say) {
+  return (visible, view) => {
+    if (!message || !visible || view === 'compact') return
+    say(message)
+    message = ''
+  }
+}

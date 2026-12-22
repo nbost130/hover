@@ -179,7 +179,7 @@ pub fn shortcut_notice(wanted: &str, got: Option<&str>, mac: bool) -> Option<Str
     // The bar shows one line and cuts off the rest, so what to do comes first.
     Some(match got {
         Some(key) => format!(
-            "Press {} to open Hover. Couldn’t set up {}, most likely because another app is using it.",
+            "Press {} to open Hover. Couldn’t set up {}.",
             name(key),
             name(wanted)
         ),
@@ -571,7 +571,7 @@ mod procedure_tests {
         assert_eq!(shortcut_notice("Alt+Space", Some("Alt+Space"), true), None);
         let moved = shortcut_notice("Alt+Space", Some("Alt+Shift+Space"), true).unwrap();
         assert!(moved.contains("Couldn’t set up Option+Space"), "{moved}");
-        assert!(moved.contains("another app"), "{moved}");
+        assert!(!moved.contains("another app"), "{moved}");
         assert!(moved.starts_with("Press Option+Shift+Space"), "{moved}");
         let none = shortcut_notice("Ctrl+Alt+Space", None, false).unwrap();
         assert!(none.contains("Ctrl+Alt+Space"), "{none}");
