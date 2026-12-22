@@ -195,6 +195,9 @@ impl Redactor {
         }
         let values = std::mem::take(&mut f.field_values);
         if values.iter().any(|v| {
+            // Secrets are looked for in the opening stretch of a value. The
+            // digest below covers all of it.
+            let v = &short(v.trim(), 1600);
             let address = v.strip_prefix("https://").unwrap_or(v);
             let verified_address = f.x_page.url.strip_prefix("https://") == Some(address)
                 && self.public_status(&f.x_page.url);
@@ -505,6 +508,25 @@ fn page_title(f: &Frame) -> String {
 /// The page or conversation a window shows.
 pub fn place(f: &Frame) -> String {
     signature((page_title(f), &f.x_page.url))
+}
+/// The page an accepted score covers. `place` also serves the repeat rule,
+/// which must not take a new message for a new page, so this is separate.
+pub fn scored_page(f: &Frame) -> String {
+    let (title, url, address) = (page_title(f), &f.x_page.url, &f.address);
+    if !url.is_empty() || !address.is_empty() {
+        return signature((title, url, address));
+    }
+    // Nothing names the page. End the score when the suspicious text changes,
+    // whether or not the user has approved it.
+    let mut bare = f.clone();
+    bare.jpeg.clear();
+    bare.cleared = Default::default();
+    let mut passages = suspicions(&bare)
+        .into_iter()
+        .map(|s| s.passage)
+        .collect::<Vec<_>>();
+    passages.sort();
+    signature((title, passages))
 }
 pub fn same_page(a: &Frame, b: &Frame) -> bool {
     a.window.id == b.window.id

@@ -103,6 +103,8 @@ struct Tree {
     document: Option<Rect>,
     #[serde(default)]
     x_page: XPage,
+    #[serde(default)]
+    address: String,
     values: Vec<String>,
     targets: Vec<Target>,
     spans: Vec<Span>,
@@ -270,6 +272,7 @@ impl Native {
         }
         frame.document = ax.document;
         frame.x_page = ax.x_page;
+        frame.address = ax.address;
         frame.targets = ax.targets;
         frame.spans = ax.spans;
         frame.field_values = ax.values;
@@ -306,6 +309,7 @@ impl Native {
             {
                 frame.document = retry.document;
                 frame.x_page = retry.x_page;
+                frame.address = retry.address;
                 frame.targets = retry.targets;
                 frame.spans = retry.spans;
                 frame.field_values = retry.values;
@@ -772,6 +776,7 @@ impl DesktopDriver for Native {
             field_values: ax.values,
             document: ax.document,
             x_page: ax.x_page,
+            address: ax.address,
             spans: ax.spans,
             targets: ax.targets,
             source: "Accessibility".into(),
@@ -1201,6 +1206,9 @@ fn a_picture_of_the_screen_leaves_out_apps_the_task_may_not_read() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern "C" {
+        fn rd_field_value(text: *const c_char) -> *mut c_char;
+    }
     #[test]
     fn a_refused_window_says_whether_it_is_private_or_unchecked() {
         assert!(admit_window(0).is_ok());
@@ -1209,5 +1217,15 @@ mod tests {
             "Incognito or private window excluded"
         );
         assert_eq!(admit_window(2).unwrap_err().to_string(), UNCHECKED_WINDOW);
+    }
+    #[test]
+    fn a_text_box_value_is_collected_whole() {
+        let collected = |value: &str| {
+            let value = CString::new(value).unwrap();
+            decode::<Vec<String>>(unsafe { rd_field_value(value.as_ptr()) }).unwrap()
+        };
+        let long = format!("{} end\n", "draft ".repeat(1000));
+        assert_eq!(collected(&long), std::slice::from_ref(&long));
+        assert_eq!(collected(" \n "), [""]);
     }
 }

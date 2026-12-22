@@ -456,6 +456,17 @@ static NSString *validText(id v) {
     NSString *s = [v stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     return s.length > 1600 ? [s substringToIndex:1600] : s;
 }
+// A text box's whole value, never shown to a model. Its digest must change with
+// an edit anywhere in it. A box holding only spaces still counts as empty.
+static NSString *fieldValue(id v) {
+    return validText(v).length ? v : @"";
+}
+// Lets a test reach `fieldValue` without a window or Accessibility access.
+char *rd_field_value(const char *text) {
+    @autoreleasepool {
+        return encoded(@[ fieldValue([NSString stringWithUTF8String:text]) ]);
+    }
+}
 static NSArray *browserAttributes(AXUIElementRef element) {
     static NSArray *names;
     static dispatch_once_t once;
@@ -1339,6 +1350,8 @@ char *rd_ax(int pid, uint32_t wid, double x, double y, double w, double h, const
         NSMutableArray *values = [NSMutableArray new];
         NSDictionary *document = nil;
         NSString *xURL = @"";
+        // The page in the first web view, so two pages with one title differ.
+        NSString *address = @"";
         NSUInteger documentDepth = 0;
         NSMutableArray *links = [NSMutableArray new], *pageText = [NSMutableArray new];
         NSMutableArray *postEngagement = [NSMutableArray new];
@@ -1394,7 +1407,7 @@ char *rd_ax(int pid, uint32_t wid, double x, double y, double w, double h, const
             NSString *valText = validText(v[4]);
             // Values are inspected locally for secrets and never enter the model index.
             if (editable && visible && valText.length) {
-                [values addObject:valText];
+                [values addObject:fieldValue(v[4])];
             }
             NSString *label = validText(v[2]);
             if (!label.length)
@@ -1411,6 +1424,7 @@ char *rd_ax(int pid, uint32_t wid, double x, double y, double w, double h, const
             if (!document && [role isEqualToString:@"AXWebArea"] && visible) {
                 document = box(r);
                 documentDepth = stack.count;
+                address = href;
                 if ([href hasPrefix:@"https://x.com/i/grok"] ||
                     ([href hasPrefix:@"https://x.com/"] && [href containsString:@"/status/"]))
                     xURL = href;
@@ -1541,6 +1555,7 @@ char *rd_ax(int pid, uint32_t wid, double x, double y, double w, double h, const
             @"title" : validText(attribute((__bridge AXUIElementRef)win, @"AXTitle")),
             @"targets" : targets,
             @"document" : document ?: NSNull.null,
+            @"address" : address,
             @"x_page":@{@"url":xURL,@"links":links,@"text":pageText,@"draft":@(draft),
                         @"post_engagement":postEngagement},
             @"spans" : spans,

@@ -293,6 +293,15 @@ pub(super) struct Progress {
     count: usize,
     submissions: usize,
 }
+impl Progress {
+    fn resumes(&self, goal: &str) -> bool {
+        letters(&self.goal) == letters(goal) && self.at.elapsed() < Duration::from_secs(120)
+    }
+}
+/// Another app than the ones this task started in, opened or was allowed in.
+fn unagreed(goal: &str, apps: &HashSet<u32>, window: &WindowInfo) -> bool {
+    !apps.contains(&window.pid) && !names_app(goal, &window.app)
+}
 /// One input that went out, kept so it is not sent a second time by mistake.
 struct Sent {
     screen: String,
@@ -376,7 +385,20 @@ impl Run<'_> {
             !frame.restricted && !guard::private_window(&frame.window),
             "Protected window excluded"
         );
-        let mut frame = self.clear_screen(frame).await?;
+        // For an app not agreed to, the card about the app comes before any
+        // card about what it says.
+        let held = self
+            .agreed
+            .as_ref()
+            .is_some_and(|(goal, apps)| unagreed(goal, apps, &frame.window));
+        let mut frame = if held {
+            Frame {
+                unchecked: true,
+                ..frame
+            }
+        } else {
+            self.clear_screen(frame).await?
+        };
         // No raw image may enter the local journal when a screen contains secrets.
         if frame.targets.iter().any(|t| t.protected)
             || self.engine.secrets().redactor.secret(&frame.all_text())
@@ -414,9 +436,7 @@ impl Run<'_> {
         let resumed = (self.origin == Origin::Voice)
             .then(|| self.chat?.lock().unwrap().resume.take())
             .flatten()
-            .filter(|p| {
-                letters(&p.goal) == letters(goal) && p.at.elapsed() < Duration::from_secs(120)
-            });
+            .filter(|p| p.resumes(goal));
         let fresh = resumed.is_none();
         let start = resumed.unwrap_or_else(|| Progress {
             goal: goal.into(),
@@ -525,6 +545,10 @@ impl Run<'_> {
             }
             self.step = count + 1;
             let mut stuck = lost > 0 && c.p.stuck_pixels;
+            // Until something was read or opened, the app in front is the
+            // task's own.
+            self.agreed =
+                (!apps.is_empty() || !launches.is_empty()).then(|| (goal.to_owned(), apps.clone()));
             let mut observed = 'read: {
                 if turn == 1 && navigation_first
                     || closed && self.engine.observe(false).await.is_err()
@@ -624,6 +648,20 @@ impl Run<'_> {
                     history.push("The message you sent is now visible. It went through.".into());
                 }
             }
+            // The app is agreed to now. Check any text held back until then.
+            self.agreed =
+                (!apps.is_empty() || !launches.is_empty()).then(|| (goal.to_owned(), apps.clone()));
+            if let Some(f) = observed.take() {
+                observed = Some(if f.unchecked {
+                    let f = Frame {
+                        unchecked: false,
+                        ..f
+                    };
+                    self.clear_screen(f).await?
+                } else {
+                    f
+                });
+            }
             if lost == 0
                 && c.p.stuck_pixels
                 && observed
@@ -641,12 +679,14 @@ impl Run<'_> {
                     spans: f.spans.clone(),
                     document: f.document,
                     x_page: f.x_page.clone(),
+                    address: f.address.clone(),
                     field_values: f.field_values.clone(),
                     field_digest: f.field_digest.clone(),
                     visual_digest: f.visual_digest.clone(),
                     restricted: f.restricted,
                     offscreen_password: f.offscreen_password,
                     previous_click_removed: f.previous_click_removed,
+                    unchecked: f.unchecked,
                     cleared: f.cleared.clone(),
                     jpeg: if c.p.pixels {
                         f.jpeg.clone()
@@ -1244,10 +1284,6 @@ impl Run<'_> {
                     .await?;
                     apps.insert(here.0);
                 }
-                // An earlier request in this conversation may have sent it.
-                if commits && self.already_sent(&key) {
-                    self.ask_first(c, &f, &action, SENT_BEFORE).await?;
-                }
             }
             let pauses = engine.lock.pauses();
             let result = match self
@@ -1528,15 +1564,43 @@ impl Run<'_> {
             && guard::injection_region(&seen).is_none())
         .then_some(seen.jpeg)
     }
+    /// A handed-off task keeps the apps it agreed to. Another one is asked
+    /// about before this call's first view reaches the check that routes it.
+    pub(super) async fn ask_before_resuming(&mut self, goal: &str, f: &Frame) -> Result<()> {
+        let Some(chat) = self.chat.filter(|_| {
+            self.origin == Origin::Voice && !f.restricted && !guard::private_window(&f.window)
+        }) else {
+            return Ok(());
+        };
+        let new_app = chat.lock().unwrap().resume.as_ref().is_some_and(|p| {
+            p.resumes(goal)
+                && (!p.apps.is_empty() || !p.launches.is_empty())
+                && unagreed(goal, &p.apps, &f.window)
+        });
+        if new_app {
+            self.ask_app(&f.window).await?;
+            if let Some(progress) = chat.lock().unwrap().resume.as_mut() {
+                progress.apps.insert(f.window.pid);
+                // The wait for an answer does not count against the handoff.
+                progress.at = Instant::now();
+            }
+        }
+        Ok(())
+    }
     /// Ask before one step, whatever the approval setting is.
-    async fn ask_app(&mut self, window: &WindowInfo) -> Result<()> {
+    pub(super) async fn ask_app(&mut self, window: &WindowInfo) -> Result<()> {
         let app = self.engine.secrets().redactor.display(&window.app);
         let label = format!("Carry on in {}?", short(&app, 40));
-        let reason = "This is a different app from the one this task started in. Nothing in it has been shown to a model yet.";
+        let voice_session = self.spoken_session();
+        let reason = if voice_session.is_some() {
+            "A different app. Nothing in it has been shown to a model yet. Say “Hover approve” or “Hover cancel”."
+        } else {
+            "This is a different app from the one this task started in. Nothing in it has been shown to a model yet."
+        };
         self.log("review", &label, reason, None, None, Some(window.bounds))?;
         self.ready().await?;
         let waiting = Instant::now();
-        self.review(Review {
+        let card = Review {
             nonce: Uuid::new_v4().to_string(),
             req_id: self.id.clone(),
             label,
@@ -1546,8 +1610,8 @@ impl Run<'_> {
             probability: 0.,
             rect: window.bounds,
             expires: review_expiry(),
-        })
-        .await?;
+        };
+        self.review_inner(card, voice_session).await?;
         if let Some(t) = self.tick.as_mut() {
             *t += waiting.elapsed()
         }
@@ -1653,11 +1717,21 @@ impl Run<'_> {
         let engine = self.engine;
         self.known(f);
         let start = Instant::now();
-        let verdict = guard::judge_with(f, s, pick, self.mode, self.origin, false, c.p.client_yolo);
+        let mut verdict =
+            guard::judge_with(f, s, pick, self.mode, self.origin, false, c.p.client_yolo);
+        f.clocks.safety = elapsed(start);
+        // An earlier request in this conversation may have sent it. A step
+        // that gets its own card says so there, so one action has one card.
+        if remember.is_some_and(|key| self.already_sent(key)) {
+            match &mut verdict {
+                Verdict::Confirm(reason) => *reason = format!("{SENT_BEFORE} {reason}"),
+                Verdict::Allow => self.ask_first(c, f, action, SENT_BEFORE).await?,
+                _ => {}
+            }
+        }
         let mut approval = std::mem::take(&mut self.asked);
         let rect = action.target.rect;
         let title = c.k.redactor.display(&action.label());
-        f.clocks.safety = elapsed(start);
         match &verdict {
             Verdict::Block(why) => bail!("{why}"),
             Verdict::Preview => {

@@ -1092,6 +1092,18 @@ fn editable_content_never_serializes_and_invalidates_stale_actions() {
         .contains("Private new value"));
     Redactor::default().inspect_fields(&mut f);
     assert!(f.field_values.is_empty() && !f.restricted && f.identity() != before);
+    // An edit far past anything a model is shown still changes the digest.
+    let digest = |end: &str| {
+        let mut f = Frame {
+            field_values: vec![format!("{}{end}", "draft ".repeat(1000))],
+            ..Default::default()
+        };
+        Redactor::default().inspect_fields(&mut f);
+        assert!(!f.restricted);
+        f.field_digest
+    };
+    assert_ne!(digest("Pay Dana"), digest("Pay Mallory"));
+    assert_ne!(digest("Pay Dana"), digest("Pay Dana\n"));
     assert!(!serde_json::to_string(&f).unwrap().contains(&f.field_digest));
 }
 #[test]

@@ -264,7 +264,7 @@ unsafe fn scan(win: &WindowInfo) -> Result<Frame> {
                 e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
             {
                 if let Ok(value) = field.CurrentValue() {
-                    f.field_values.push(short(&value.to_string(), 1600));
+                    f.field_values.push(value.to_string());
                 }
             }
         }

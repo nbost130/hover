@@ -140,6 +140,10 @@ pub struct Frame {
     pub document: Option<Rect>,
     #[serde(skip)]
     pub x_page: XPage,
+    /// The address of the page a browser shows, where the platform reports
+    /// one. Local only.
+    #[serde(skip)]
+    pub address: String,
     #[serde(skip)]
     pub observation_ms: f64,
     #[serde(skip)]
@@ -151,6 +155,10 @@ pub struct Frame {
     /// Set by the runtime only on an observed, same-window transition.
     #[serde(skip)]
     pub previous_click_removed: bool,
+    /// Set by the runtime only: the user has not agreed to this window's app,
+    /// so its text is not checked yet and no model may see it.
+    #[serde(skip)]
+    pub unchecked: bool,
     /// Set by the runtime only, from the user's own approvals.
     #[serde(skip)]
     pub cleared: Cleared,
