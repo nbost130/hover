@@ -1,10 +1,12 @@
 //! Grant-only routing is scoped to a user run. Never touch probes, MCP,
 //! background work, explicit API selections or global CLI credentials.
 use super::*;
-use crate::settings::{data_dir, CodexPreset};
+use crate::endpoint::{MESSAGES_MAX_OUTPUT, RESPONSES_MAX_OUTPUT};
+use crate::settings::{data_dir, CodexPreset, Unbilled};
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::future::Future;
+use std::path::Path;
 use time::OffsetDateTime;
 
 tokio::task_local! { static ENABLED: bool; }
@@ -50,6 +52,8 @@ struct Rate {
     /// Nanodollars per token.
     input: i64,
     output: i64,
+    /// The output cap the request is sent with.
+    max_output: i64,
     /// Headroom required before a call: the entire context and capped output,
     /// or the fixed synthetic fixture (text only, <=64 KiB plus protocol).
     hold: i64,
@@ -62,6 +66,7 @@ const OPENAI: Rate = Rate {
     model: "gpt-4.1-mini",
     input: 400,
     output: 1600,
+    max_output: RESPONSES_MAX_OUTPUT,
     hold: 500_000_000,
     bench_hold: 40_000_000,
 };
@@ -72,18 +77,22 @@ const ANTHROPIC: Rate = Rate {
     model: "claude-sonnet-4-6",
     input: 3000,
     output: 15000,
+    max_output: MESSAGES_MAX_OUTPUT,
     hold: 4 * USD,
     bench_hold: 300_000_000,
 };
 const WINDOW: i64 = 31 * 86400;
+// Generous bounds for tokens that are not in the prompt text.
+const FRAMING_TOKENS: i64 = 2_000;
+const IMAGE_TOKENS: i64 = 10_000;
 fn ledger() -> PathBuf {
     data_dir().join("credit-routing.sqlite")
 }
 fn now() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
 }
-fn open() -> Result<Connection> {
-    let db = Connection::open_with_flags(ledger(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+fn open(path: &Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.busy_timeout(Duration::from_millis(100))?;
     Ok(db)
 }
@@ -153,7 +162,28 @@ impl Route {
             self.rate().hold
         }
     }
-    fn reserve(self, db: &mut Connection, binding: &[u8], bench: bool, at: i64) -> Result<i64> {
+    /// The most this one request can cost: a token is at least one byte of
+    /// prompt, and the output is capped.
+    fn ceiling(self, text: &str, image: bool, bench: bool) -> i64 {
+        let rate = self.rate();
+        let input = (text.len() as i64)
+            .saturating_add(FRAMING_TOKENS)
+            .saturating_add(if image { IMAGE_TOKENS } else { 0 });
+        input
+            .saturating_mul(rate.input)
+            .saturating_add(rate.max_output * rate.output)
+            .min(self.hold(bench))
+    }
+    /// Admits a call only with headroom for the full hold, and records
+    /// `charge`, what stays in the ledger if nothing more is ever learned.
+    fn reserve(
+        self,
+        db: &mut Connection,
+        binding: &[u8],
+        bench: bool,
+        at: i64,
+        charge: i64,
+    ) -> Result<i64> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !bench {
             let approved: Vec<u8> = tx.query_row(
@@ -176,7 +206,7 @@ impl Route {
         );
         tx.execute(
             "INSERT INTO calls(provider,at,amount,bench,pending) VALUES(?,?,?,?,1)",
-            params![self.name(), at, hold, bench],
+            params![self.name(), at, charge, bench],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
@@ -198,22 +228,56 @@ impl Route {
         let binding = self.binding(k)?;
         let prefs = self.prefs();
         let target = crate::endpoint::Target::new(&prefs, k)?;
-        let id = self.reserve(&mut open()?, &binding, bench, now())?;
-        let (answer, usage) = target.credit_request(http, text, image, structured).await?;
-        let amount = self.price(&usage).context("No valid API usage")?;
-        ensure!(amount <= self.hold(bench), "Unexpected API usage");
-        ensure!(
-            open()?.execute(
-                "UPDATE calls SET amount=?,pending=0 WHERE id=? AND provider=? AND pending=1",
-                params![amount, id, self.name()]
-            )? == 1,
-            "Missing reservation"
-        );
+        let charge = self.ceiling(text, image.is_some(), bench);
+        let request = target.credit_request(http, text, image, structured);
+        let (answer, amount) = self
+            .metered(&ledger(), &binding, bench, charge, request)
+            .await?;
         crate::meter::record(
             "credit",
             json!({"provider":self.name(),"usd":amount as f64/USD as f64,"benchmark":bench}),
         );
         answer
+    }
+    /// Runs one request against the ledger. Its row is written as `charge`
+    /// before anything is sent, never as the hold, so a timeout, a cancel, an
+    /// error or a dead process leaves that and nothing more. It only goes down
+    /// when the provider reports usage or cannot have billed the request.
+    /// An unsettled row stays pending, which pauses this route for a minute.
+    async fn metered(
+        self,
+        path: &Path,
+        binding: &[u8],
+        bench: bool,
+        charge: i64,
+        request: impl Future<Output = Result<(Result<String>, Value)>>,
+    ) -> Result<(Result<String>, i64)> {
+        let id = self.reserve(&mut open(path)?, binding, bench, now(), charge)?;
+        let (answer, usage) = match request.await {
+            Ok(reply) => reply,
+            Err(e) => {
+                if e.is::<Unbilled>() {
+                    // If this write fails the charge stays, the safe side.
+                    let _ = self.settle(path, id, 0, true);
+                }
+                return Err(e);
+            }
+        };
+        let amount = self.price(&usage).context("No valid API usage")?;
+        // Record what the provider reports, even when it is more than expected.
+        self.settle(path, id, amount, false)?;
+        ensure!(amount <= self.hold(bench), "Unexpected API usage");
+        Ok((answer, amount))
+    }
+    fn settle(self, path: &Path, id: i64, amount: i64, pending: bool) -> Result<()> {
+        ensure!(
+            open(path)?.execute(
+                "UPDATE calls SET amount=?,pending=? WHERE id=? AND provider=? AND pending=1",
+                params![amount, pending, id, self.name()]
+            )? == 1,
+            "Missing reservation"
+        );
+        Ok(())
     }
     #[cfg(test)]
     pub(crate) fn setup(self) -> Result<()> {
@@ -222,7 +286,7 @@ impl Route {
     }
     #[cfg(test)]
     pub(crate) fn approve(self, k: &Keys) -> Result<()> {
-        open()?.execute(
+        open(&ledger())?.execute(
             "INSERT OR REPLACE INTO approvals VALUES(?,?)",
             params![self.name(), self.binding(k)?],
         )?;
@@ -241,21 +305,22 @@ mod tests {
         let mut db = Connection::open(&path)?;
         initialize(&db)?;
         let r = Route::Interactive;
-        assert!(r.reserve(&mut db, b"a", false, 0).is_err());
+        let h = r.hold(false);
+        assert!(r.reserve(&mut db, b"a", false, 0, h).is_err());
         for provider in ["openai", "anthropic"] {
             db.execute("INSERT INTO approvals VALUES(?,?)", params![provider, b"a"])?;
         }
-        assert!(r.reserve(&mut db, b"changed", false, 0).is_err());
+        assert!(r.reserve(&mut db, b"changed", false, 0, h).is_err());
         db.execute(
             "INSERT INTO calls(provider,at,amount,bench,pending) VALUES('openai',0,?,0,0)",
             [90 * USD - r.hold(false)],
         )?;
-        r.reserve(&mut db, b"a", false, 0)?;
+        r.reserve(&mut db, b"a", false, 0, h)?;
         drop(db);
         let mut db = Connection::open(path)?;
-        assert!(r.reserve(&mut db, b"a", false, WINDOW).is_err());
-        Route::Desktop.reserve(&mut db, b"a", false, 1)?;
-        r.reserve(&mut db, b"a", false, WINDOW + 1)?;
+        assert!(r.reserve(&mut db, b"a", false, WINDOW, h).is_err());
+        Route::Desktop.reserve(&mut db, b"a", false, 1, Route::Desktop.hold(false))?;
+        r.reserve(&mut db, b"a", false, WINDOW + 1, h)?;
         Ok(())
     }
     #[test]
@@ -263,13 +328,116 @@ mod tests {
         let mut db = Connection::open_in_memory()?;
         initialize(&db)?;
         let r = Route::Desktop;
-        r.reserve(&mut db, b"a", true, 0)?;
-        assert!(r.reserve(&mut db, b"a", true, 1).is_err());
-        r.reserve(&mut db, b"a", true, 61)?;
-        r.reserve(&mut db, b"a", true, 122)?;
-        assert!(r.reserve(&mut db, b"a", true, 183).is_err());
+        let h = r.hold(true);
+        r.reserve(&mut db, b"a", true, 0, h)?;
+        assert!(r.reserve(&mut db, b"a", true, 1, h).is_err());
+        r.reserve(&mut db, b"a", true, 61, h)?;
+        r.reserve(&mut db, b"a", true, 122, h)?;
+        assert!(r.reserve(&mut db, b"a", true, 183, h).is_err());
         Ok(())
     }
+    /// A fresh approved ledger, one request through it, and the row it leaves.
+    async fn row_after(
+        request: impl Future<Output = Result<(Result<String>, Value)>>,
+        wait: Duration,
+    ) -> Result<(i64, bool)> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("usage.sqlite");
+        let db = Connection::open(&path)?;
+        initialize(&db)?;
+        db.execute("INSERT INTO approvals VALUES('anthropic',?)", [b"a"])?;
+        let route = Route::Desktop;
+        let charge = route.ceiling("prompt", false, false);
+        // A timeout here drops the call, as Stop and a planner deadline do.
+        let _ =
+            tokio::time::timeout(wait, route.metered(&path, b"a", false, charge, request)).await;
+        // Reopened, as after the process exits.
+        Ok(
+            Connection::open(&path)?.query_row("SELECT amount,pending FROM calls", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_call_without_usage_keeps_its_ceiling_and_never_the_hold() -> Result<()> {
+        type Reply = Result<(Result<String>, Value)>;
+        let route = Route::Desktop;
+        let ceiling = route.ceiling("prompt", false, false);
+        assert!(ceiling * 20 < route.hold(false));
+        let wait = Duration::from_secs(5);
+        let failed = |why: &'static str| async move { Reply::Err(anyhow::anyhow!(why)) };
+        let replied = |usage: Value| async move { Reply::Ok((Ok("ok".into()), usage)) };
+
+        // May have been charged: timeout, broken reply, no usage, cancel.
+        for why in ["Credit API timed out", "Credit API incomplete reply"] {
+            assert_eq!(row_after(failed(why), wait).await?, (ceiling, true));
+        }
+        assert_eq!(row_after(replied(json!({})), wait).await?, (ceiling, true));
+        let hung = std::future::pending::<Reply>();
+        let cancelled = row_after(hung, Duration::from_millis(50)).await?;
+        assert_eq!(cancelled, (ceiling, true));
+
+        // Cannot have been charged: the hold goes, the pause stays.
+        let refused = async {
+            let marker = Unbilled("Credit API returned 429".into());
+            Reply::Err(anyhow::Error::msg(marker))
+        };
+        assert_eq!(row_after(refused, wait).await?, (0, true));
+
+        // Usage settles exactly, also when it is more than the hold.
+        let usage = json!({"input_tokens":1000,"output_tokens":100});
+        assert_eq!(row_after(replied(usage), wait).await?, (4_500_000, false));
+        let usage = json!({"input_tokens":2_000_000,"output_tokens":1});
+        assert!(route.price(&usage).unwrap() > route.hold(false));
+        assert_eq!(
+            row_after(replied(usage.clone()), wait).await?,
+            (route.price(&usage).unwrap(), false)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_ceiling_covers_the_worst_reply_and_stops_at_the_hold() {
+        for route in [Route::Interactive, Route::Desktop] {
+            let rate = route.rate();
+            let text = "é".repeat(10_000);
+            let worst = json!({"input_tokens":text.len(),"output_tokens":rate.max_output});
+            assert!(route.ceiling(&text, false, false) >= route.price(&worst).unwrap());
+            assert!(route.ceiling(&text, true, false) > route.ceiling(&text, false, false));
+            let huge = "a".repeat(4_000_000);
+            assert_eq!(route.ceiling(&huge, false, false), route.hold(false));
+        }
+    }
+
+    #[tokio::test]
+    async fn only_refused_or_undelivered_requests_are_unbilled() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let http = Client::builder().no_proxy().build()?;
+        for (status, unbilled) in [(401, true), (429, true), (500, false), (529, false)] {
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let url = format!("http://{}", server.local_addr()?);
+            let serve = async {
+                let (mut socket, _) = server.accept().await?;
+                let _ = socket.read(&mut [0; 4096]).await?;
+                let reply = format!("HTTP/1.1 {status} X\r\ncontent-length: 0\r\n\r\n");
+                socket.write_all(reply.as_bytes()).await?;
+                anyhow::Ok(())
+            };
+            let (served, got) = tokio::join!(
+                serve,
+                crate::settings::request(http.post(url), "Credit API")
+            );
+            served?;
+            assert_eq!(got.unwrap_err().is::<Unbilled>(), unbilled, "{status}");
+        }
+        // Nothing listens here, so nothing was delivered.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let got = crate::settings::request(http.post(format!("http://{closed}")), "Credit API");
+        assert!(got.await.unwrap_err().is::<Unbilled>());
+        Ok(())
+    }
+
     #[test]
     fn one_table_names_and_prices_both_routes() {
         for (route, rate) in [(Route::Interactive, &OPENAI), (Route::Desktop, &ANTHROPIC)] {
