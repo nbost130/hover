@@ -66,6 +66,13 @@ static CGError fixtureDisplays(CGPoint point, uint32_t max, CGDirectDisplayID *d
 #define AXUIElementCreateApplication(pid) ((AXUIElementRef)CFBridgingRetain(fixtureApp))
 #define AXUIElementSetMessagingTimeout(element, seconds) ((void)(element))
 #define AXIsProcessTrusted() trusted
+// 0 reads the real clock. Anything else is how far each read moves a fake one.
+static CFAbsoluteTime tick;
+static CFAbsoluteTime fixtureClock(void) {
+    static CFAbsoluteTime now;
+    return tick ? (now += tick) : CFAbsoluteTimeGetCurrent();
+}
+#define CFAbsoluteTimeGetCurrent fixtureClock
 #define _AXUIElementGetWindow fixtureWindowID
 #define CGWindowListCopyWindowInfo(option, window) ((CFArrayRef)CFBridgingRetain(screen))
 #include "../src-rust/native/desktop.m"
@@ -138,6 +145,13 @@ static void checkPrivateWalk(void) {
     CHECK(walk(@[@{@"AXRole": @"AXGroup", @"AXChildren": NSNull.null}]));
     CHECK(walk(@[@{@"AXRole": @"AXButton", @"AXDescription": NSNull.null}]));
     CHECK(walk(@[@{}]));
+    // A walk still running at the two-second ceiling counts as private. These
+    // twenty buttons take about one second on the first clock and four on the second.
+    tick = 0.05;
+    CHECK(!walk(buttons(20)));
+    tick = 0.2;
+    CHECK(walk(buttons(20)));
+    tick = 0;
 }
 
 static void checkAskedWindow(void) {
