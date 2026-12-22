@@ -1737,7 +1737,10 @@ impl Run<'_> {
             }
             elsewhere = None;
             let identity = guard::calm(&after);
-            if after.source.contains("(partial)") || identity == original {
+            // A partial read can show that something is there, never that it
+            // has gone.
+            let partial = after.source.contains("(partial)");
+            if identity == original {
                 last = None;
                 held = None;
                 latest = Some((false, after));
@@ -1748,16 +1751,24 @@ impl Run<'_> {
             let switched = clicked
                 .then(|| guard::switched(before, &after, &action.target))
                 .flatten();
-            let removed = clicked && guard::removed(before, &after, &action.target);
+            let removed = clicked && !partial && guard::removed(before, &after, &action.target);
             let typed = matches!(action.gesture, Gesture::Type { submit: false, .. })
                 && !after.field_digest.is_empty()
-                && after.field_digest != before.field_digest;
+                && after.field_digest != before.field_digest
+                // The digest also changes when the field was simply not read.
+                && (!partial
+                    || after
+                        .targets
+                        .iter()
+                        .any(|t| t.editable && t.rect == action.target.rect));
             let posted = sent.as_ref().is_some_and(|text| {
                 after.field_digest == before.field_digest
                     && shown(&after, text, action.target.rect)
                         > shown(before, text, action.target.rect)
             });
-            let outcome = if question(&after) {
+            // Against a partial first read, an old button can look new.
+            let asks = !(partial && before.source.contains("(partial)")) && question(&after);
+            let outcome = if asks {
                 Some("It asks to confirm")
             } else if let Some(state) = &switched {
                 Some(state.as_str())
@@ -1772,6 +1783,13 @@ impl Run<'_> {
             } else {
                 None
             };
+            // Nothing seen yet. Keep looking for as long as the reads allow.
+            if partial && outcome.is_none() {
+                last = None;
+                held = None;
+                latest = Some((false, after));
+                continue;
+            }
             // A transient empty page or a field that reverts on validation
             // must not authorize the next input. Require a stable observation.
             // In a window that never stops changing, the same result has to
@@ -1824,10 +1842,6 @@ impl Run<'_> {
         )?;
         // Never repeated, but not the end either. The next look at the window
         // decides whether it worked or what else to try.
-        ensure!(
-            !after.source.contains("(partial)"),
-            "Input sent once. I couldn’t confirm a change and won’t repeat it."
-        );
         Ok((false, after))
     }
 }

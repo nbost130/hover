@@ -33,6 +33,8 @@ struct Device {
     /// Models a page that updates by itself: every read has different text.
     live: bool,
     partial_first: bool,
+    /// Models a window too large to ever read in full.
+    partial: bool,
     protected_after_launch: bool,
     /// Models a conversation that keeps updating. A sent message shows up in
     /// it, or nothing tells whether it was sent.
@@ -133,7 +135,7 @@ impl DesktopDriver for Device {
         if self.protected_after_launch && self.destinations.lock().unwrap().len() == 1 {
             f.restricted = true;
         }
-        if self.partial_first && read == 1 {
+        if self.partial || (self.partial_first && read == 1) {
             f.source.push_str(" (partial)");
         }
         if self.new_tab.is_some() {
@@ -3159,4 +3161,39 @@ async fn a_window_still_opening_is_read_again_but_never_forever() {
         assert_eq!(lab.launches(), 1);
         assert_eq!(lab.clicks(), usize::from(finishes));
     }
+}
+
+#[tokio::test]
+async fn a_window_that_is_partial_on_every_read_can_still_be_used() {
+    // A switch that changed, or a message now shown, is there to be seen.
+    let switch = Device {
+        partial: true,
+        switch: true,
+        ..Default::default()
+    };
+    let chat = Device {
+        partial: true,
+        chat: Some(true),
+        ..Default::default()
+    };
+    for (device, next, goal) in [
+        (switch, click("Claude"), "Turn on Claude in this window"),
+        (chat, reply(true), "Reply to Dana in this window"),
+    ] {
+        let lab = yolo(device, vec![next, done()]);
+        let v = lab.run(goal).await.unwrap();
+        assert_eq!((lab.clicks(), &v["verified"]), (1, &json!(true)), "{goal}");
+    }
+    // The control may only have been missed, so its absence proves nothing.
+    // The task still carries on, and says the result is unconfirmed.
+    let lab = yolo(
+        Device {
+            partial: true,
+            ..Default::default()
+        },
+        vec![click("Refresh Metrics"), done()],
+    );
+    let v = lab.run(GOAL).await.unwrap();
+    assert_eq!((lab.clicks(), &v["verified"]), (1, &json!(false)));
+    assert_eq!(lab.screens().len(), 2);
 }
