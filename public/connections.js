@@ -32,7 +32,7 @@ const consent = () => `<div class="group"><h2>Desktop access</h2>
 ${sw('screen', 'Read the active window', 'Allow your model and Decision 2 to see the window title and control labels. OCR can read custom controls.')}
 ${sw('incognito_shield', 'Incognito shield', 'Avoid reading anything in Incognito, InPrivate or Private Browsing windows: no text, controls, URLs or screenshots.')}
 ${sw('pixels', 'Include window images', 'Share a screenshot when possible. Hide private content before you start.')}
-${sw('stuck_pixels', 'Send a picture only when stuck', 'Work from names and text first. If that is not enough, share the window in use, then the whole screen. Private browser windows and password managers are left out.')}
+${sw('stuck_pixels', 'Send a picture only when stuck', 'Work from names and text first. If that is not enough, share the window in use, then a picture of the screen showing only the apps the task already works in. Private browser windows and password managers are left out.')}
 ${sw('thumbnails', 'Save local previews', 'Keep small screenshots in your activity log. Exports include these images.')}
 </div>
 <div class="group"><h2>System permissions</h2><p class="hint">Desktop control uses Accessibility and Input Monitoring. Access updates automatically. Images and voice are optional.</p>

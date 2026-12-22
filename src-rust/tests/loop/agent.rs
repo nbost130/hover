@@ -120,7 +120,9 @@ impl DesktopDriver for Device {
     fn picture_text(&self, _: &str) -> Result<Vec<String>> {
         Ok(self.drawn_text.into_iter().map(String::from).collect())
     }
-    fn screen(&self, near: &WindowInfo) -> Result<Frame> {
+    fn screen(&self, near: &WindowInfo, apps: &[u32]) -> Result<Frame> {
+        // Only the app this task started in may be drawn.
+        assert_eq!(apps, [near.pid]);
         let text = self.screen_text.ok_or_else(|| anyhow::anyhow!("None"))?;
         Ok(Frame {
             window: near.clone(),

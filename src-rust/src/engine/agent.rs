@@ -699,12 +699,12 @@ impl Run<'_> {
             }
             if let Some(view) = clean.as_mut().filter(|v| stuck && !v.jpeg.is_empty()) {
                 let wide = if lost > 1 {
-                    self.whole_screen(c, &view.window).await
+                    self.whole_screen(c, &view.window, &apps).await
                 } else {
                     None
                 };
                 let (what, hint) = if wide.is_some() {
-                    ("the whole screen", "Other apps are shown only to help you find the way, and private windows are left out. Act in the front window, or open the app you need.")
+                    ("the whole screen", "Only apps this task already works in are shown, and private windows are left out. Act in the front window, or open the app you need.")
                 } else {
                     ("this window", "Use it to find the way, then click only elements listed in screen.elements, scroll, or use the keyboard.")
                 };
@@ -1507,10 +1507,17 @@ impl Run<'_> {
         };
         !c.k.redactor.secret(&seen.all_text()) && guard::injection_region(&seen).is_none()
     }
-    /// The display in use, unless something on it must not leave this Mac.
-    async fn whole_screen(&self, c: &Session<'_>, front: &WindowInfo) -> Option<String> {
+    /// The display in use, showing only apps this task may read, unless
+    /// something on it must not leave this Mac.
+    async fn whole_screen(
+        &self,
+        c: &Session<'_>,
+        front: &WindowInfo,
+        apps: &HashSet<u32>,
+    ) -> Option<String> {
         let (dev, near) = (self.engine.device.clone(), front.clone());
-        let seen = tokio::task::spawn_blocking(move || dev.screen(&near))
+        let apps = apps.iter().copied().collect::<Vec<_>>();
+        let seen = tokio::task::spawn_blocking(move || dev.screen(&near, &apps))
             .await
             .ok()?
             .ok()?;

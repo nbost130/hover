@@ -315,6 +315,16 @@ impl Native {
         Ok(frame)
     }
 }
+/// Only listed windows are drawn in a picture of the screen: those of apps this
+/// task may already read. Another browser window could be a private one that
+/// does not say so, so those are never listed.
+fn may_draw(w: &WindowInfo, near: &WindowInfo, apps: &[u32]) -> bool {
+    apps.contains(&w.pid)
+        && !private_window(w)
+        && !crate::guard::browser_private_window(w)
+        && (same_window(w, near) || !crate::navigation::is_browser(&w.app))
+}
+
 impl DesktopDriver for Native {
     fn release_capture(&self) {
         unsafe { rd_release_capture() }
@@ -448,22 +458,16 @@ impl DesktopDriver for Native {
     fn observe(&self, pixels: bool) -> Result<Frame> {
         self.read_window(pixels, None)
     }
-    fn screen(&self, near: &WindowInfo) -> Result<Frame> {
+    fn screen(&self, near: &WindowInfo, apps: &[u32]) -> Result<Frame> {
         let here = self
             .displays(true)?
             .into_iter()
             .find(|d| d.windows.iter().any(|w| same_window(w, near)))
             .context("That window is no longer on a display")?;
-        // Only listed windows are drawn. Another browser window could be a
-        // private one that does not say so, so those are never listed.
         let shown = here
             .windows
             .iter()
-            .filter(|w| {
-                !private_window(w)
-                    && !crate::guard::browser_private_window(w)
-                    && (same_window(w, near) || !crate::navigation::is_browser(&w.app))
-            })
+            .filter(|w| may_draw(w, near, apps))
             .map(|w| w.id as u32)
             .collect::<Vec<_>>();
         let b = near.bounds;
@@ -1139,4 +1143,25 @@ impl DesktopDriver for Native {
             }
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_picture_of_the_screen_leaves_out_apps_the_task_may_not_read() {
+    let window = |id, pid, app: &str| WindowInfo {
+        id,
+        pid,
+        app: app.into(),
+        title: "Weekly".into(),
+        ..Default::default()
+    };
+    let near = window(1, 17, "Notes");
+    let draws = |w: WindowInfo, apps: &[u32]| may_draw(&w, &near, apps);
+    assert!(draws(near.clone(), &[17]));
+    assert!(draws(window(2, 17, "Notes"), &[17]));
+    assert!(!draws(window(3, 30, "Mail"), &[17]));
+    assert!(draws(window(3, 30, "Mail"), &[17, 30]));
+    // An approved app does not make these safe to show.
+    assert!(!draws(window(4, 40, "Safari"), &[17, 40]));
+    assert!(!draws(window(5, 50, "1Password"), &[17, 50]));
 }
