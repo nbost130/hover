@@ -794,7 +794,10 @@ function ensureWaylandSelects() {
 }
 const focusChoice = (selector) =>
   waylandSelects ? waylandSelects.focus(selector) : $(selector)?.focus({ preventScroll: true })
+const settingsRecoveryNotice =
+  'Saved settings could not be read. Device only is on. Review Connections before saving. Hover will back up the original file.'
 function renderSettings(data) {
+  if (main && data.settings_recovery && !state?.settings_recovery) notify(settingsRecoveryNotice, true)
   const waitingForGrant = floating && widgetView === 'setup' && state && !desktopReady()
   if (data.mode && data.mode !== 'dry_run' && pendingPreview) {
     pendingPreview = null
@@ -1567,6 +1570,8 @@ async function init() {
     compose()
     // Said after the first view is set, which clears any earlier notice.
     if (state.shortcut_notice) notify(state.shortcut_notice, true)
+    // The console starts hidden, so the bar has to say this too.
+    if (state.settings_recovery) notify(settingsRecoveryNotice, true)
   }
   $('#composer').onsubmit = (e) => {
     e.preventDefault()
