@@ -38,6 +38,8 @@ struct TestWindow {
     opens_window: bool,
     /// The text waiting in the window's field was changed.
     edited: AtomicBool,
+    /// A hand touches the mouse during a read, after this many more reads.
+    interrupt: std::sync::Mutex<Option<(usize, Arc<Interlock>)>>,
 }
 impl DesktopDriver for TestWindow {
     fn supports(&self) -> reflexdesk::platform::Capabilities {
@@ -59,6 +61,13 @@ impl DesktopDriver for TestWindow {
         Ok(())
     }
     fn observe(&self, pixels: bool) -> Result<Frame> {
+        let mut hand = self.interrupt.lock().unwrap();
+        match hand.take() {
+            Some((0, lock)) => lock.event(false),
+            Some((reads, lock)) => *hand = Some((reads - 1, lock)),
+            None => {}
+        }
+        drop(hand);
         let mut f = Frame {
             window: WindowInfo {
                 id: 6,
@@ -636,6 +645,122 @@ async fn takeover_waits_for_explicit_resume() {
     assert!(lab.rt.resume());
     job.await.unwrap().unwrap();
     assert_eq!(lab.count(), 1);
+}
+/// Waits for the run to pause. False when it ended without waiting.
+async fn paused<T>(rt: &Runtime, job: &tokio::task::JoinHandle<T>) -> bool {
+    for _ in 0..600 {
+        if rt.lock.state() == "paused" {
+            return true;
+        }
+        if job.is_finished() {
+            break;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    false
+}
+#[tokio::test]
+async fn a_mouse_move_during_the_last_look_waits_and_decides_again() {
+    let lab = Lab::new(TestWindow::default(), 0, false);
+    // The first read is for the choice, the second is the last look.
+    *lab.d.interrupt.lock().unwrap() = Some((1, lab.rt.lock.clone()));
+    let job = lab.start(Origin::Local);
+    // More pauses than the loading limit allows tries.
+    for pause in 0..5 {
+        assert!(paused(&lab.rt, &job).await, "pause {pause} ended the run");
+        assert_eq!(lab.count(), 0);
+        if pause < 4 {
+            *lab.d.interrupt.lock().unwrap() = Some((1, lab.rt.lock.clone()));
+        }
+        assert!(lab.rt.resume());
+    }
+    job.await.unwrap().unwrap();
+    assert_eq!(lab.count(), 1);
+    assert_eq!(lab.b.calls.load(SeqCst), 6);
+}
+#[tokio::test]
+async fn an_approved_action_is_checked_again_after_a_pause_within_the_card_life() {
+    for (case, refused) in [
+        ("same", None),
+        // Dropped. What Hover then tries has no model in this fixture.
+        ("edited", Some("")),
+        ("moved", Some("")),
+        ("expired", Some("Approval expired")),
+        ("stopped", Some("")),
+    ] {
+        let lab = Lab::new(
+            TestWindow {
+                external: true,
+                ..Default::default()
+            },
+            0,
+            false,
+        );
+        let job = lab.start(Origin::Local);
+        let card = lab.pending().await;
+        // The next read is the last look before sending.
+        *lab.d.interrupt.lock().unwrap() = Some((0, lab.rt.lock.clone()));
+        lab.rt.respond(&card.nonce, true).unwrap();
+        assert!(
+            paused(&lab.rt, &job).await,
+            "{case}: the pause ended the run"
+        );
+        assert_eq!(lab.count(), 0);
+        match case {
+            "edited" => lab.d.edited.store(true, SeqCst),
+            "moved" => lab.d.moved.store(true, SeqCst),
+            "expired" => {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(REVIEW_TTL + 1)).await;
+                tokio::time::resume();
+            }
+            _ => {}
+        }
+        if case == "stopped" {
+            lab.rt.stop();
+        } else {
+            assert!(lab.rt.resume());
+        }
+        let result = tokio::time::timeout(Duration::from_secs(3), job)
+            .await
+            .unwrap()
+            .unwrap();
+        match refused {
+            None => {
+                result.unwrap();
+                assert_eq!(lab.count(), 1, "{case}");
+            }
+            Some(why) => {
+                let said = result.unwrap_err().to_string();
+                assert!(said.contains(why), "{case}: {said}");
+                assert_eq!(lab.count(), 0, "{case}");
+            }
+        }
+    }
+}
+#[tokio::test]
+async fn a_pause_right_after_approval_does_not_outlast_the_card() {
+    let lab = Lab::new(
+        TestWindow {
+            external: true,
+            ..Default::default()
+        },
+        0,
+        false,
+    );
+    let job = lab.start(Origin::Local);
+    let card = lab.pending().await;
+    lab.rt.respond(&card.nonce, true).unwrap();
+    // The hand leaves the button before the step has run again.
+    lab.rt.lock.event(false);
+    assert!(paused(&lab.rt, &job).await);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(REVIEW_TTL + 1)).await;
+    tokio::time::resume();
+    assert!(lab.rt.resume());
+    let said = job.await.unwrap().unwrap_err().to_string();
+    assert!(said.contains("Approval expired"), "{said}");
+    assert_eq!(lab.count(), 0);
 }
 #[tokio::test]
 async fn mcp_requires_local_consent_and_has_no_second_run() {

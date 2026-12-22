@@ -973,6 +973,7 @@ pub struct Interlock {
     no_pointer_input: AtomicU64,
     last_escape: AtomicU64,
     emergencies: AtomicU64,
+    pauses: AtomicU64,
     changed: tokio::sync::Notify,
     os_seq: Mutex<u64>,
     os_cond: Condvar,
@@ -1071,8 +1072,17 @@ impl Interlock {
             })
             .is_ok()
         {
+            self.pauses.fetch_add(1, Ordering::SeqCst);
             self.wake();
         }
+    }
+    pub fn pauses(&self) -> u64 {
+        self.pauses.load(Ordering::SeqCst)
+    }
+    /// Paused now, or paused and resumed since `pauses()` read `seen`. A stop
+    /// alone is neither.
+    pub fn interrupted(&self, seen: u64) -> bool {
+        self.pauses() != seen || self.state() == "paused"
     }
     pub fn resume(&self, t: u64) -> bool {
         self.transition((t & !3) | PAUSED, t)

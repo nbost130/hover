@@ -281,6 +281,8 @@ pub(crate) fn approval_timeout(card: &str, why: &str) -> String {
 
 pub type Sink = Arc<dyn Fn(&str, Value) + Sync + Send>;
 pub const REVIEW_TTL: u64 = 45;
+/// When an answered card's life ends, and the pauses counted as it went up.
+type CardLife = (tokio::time::Instant, u64);
 struct Pending {
     voice_session: Option<String>,
     card: Review,
@@ -335,7 +337,7 @@ struct Run<'a> {
     workflow_steps: Vec<WorkflowStep>,
     workflow_uncertain: bool,
     /// A card was answered for the action about to be sent.
-    asked: bool,
+    asked: Option<CardLife>,
     workflow_parent: Option<String>,
     cleared: HashMap<(u32, u64), Cleared>,
 }
@@ -1874,7 +1876,7 @@ impl Runtime {
             chat,
             workflow_steps: Vec::new(),
             workflow_uncertain: false,
-            asked: false,
+            asked: None,
             workflow_parent: None,
             cleared: HashMap::new(),
         })
@@ -2302,7 +2304,7 @@ impl Runtime {
             chat,
             workflow_steps: Vec::new(),
             workflow_uncertain: false,
-            asked: false,
+            asked: None,
             workflow_parent: None,
             cleared: HashMap::new(),
         };
@@ -3065,6 +3067,21 @@ impl Run<'_> {
         );
         Ok(())
     }
+    /// Taken as a card goes up.
+    fn card_life(&self) -> CardLife {
+        let until = tokio::time::Instant::now() + Duration::from_secs(REVIEW_TTL);
+        (until, self.engine.lock.pauses())
+    }
+    /// A pause since the card went up leaves the approval only what is left of
+    /// the card's own life. Resume does not make it good for longer.
+    fn check_card_life(&self, approval: Option<CardLife>) -> Result<()> {
+        ensure!(
+            approval.is_none_or(|(until, pauses)| self.engine.lock.pauses() == pauses
+                || tokio::time::Instant::now() < until),
+            "Approval expired. Repeat the task."
+        );
+        Ok(())
+    }
     async fn review(&self, card: Review) -> Result<()> {
         self.review_inner(card, None).await
     }
@@ -3653,7 +3670,7 @@ impl Run<'_> {
                 "Remove private values from this step"
             );
             let mut tries = 0;
-            loop {
+            'decide: loop {
                 tries += 1;
                 ensure!(
                     tries <= 4,
@@ -3818,6 +3835,7 @@ impl Run<'_> {
                     );
                 }
                 engine.device.require_control()?;
+                let mut approval = None;
                 if let Verdict::Confirm(reason) = &verdict {
                     let card = Review {
                         nonce: Uuid::new_v4().to_string(),
@@ -3842,6 +3860,7 @@ impl Run<'_> {
                     };
                     self.log("review", &title, reason, Some(&f), Some(&pick), Some(rect))?;
                     let opened = Instant::now();
+                    approval = Some(self.card_life());
                     self.review(card).await?;
                     if let Some(t) = self.tick.as_mut() {
                         *t += opened.elapsed();
@@ -3852,34 +3871,58 @@ impl Run<'_> {
                     self.ask_first(c, &f, &action, agent::SENT_BEFORE).await?;
                 }
                 // Either card showed the text that is about to be sent.
-                let carded =
-                    std::mem::take(&mut self.asked) || matches!(verdict, Verdict::Confirm(_));
-                self.ready().await?;
-                let started = Instant::now();
-                let dev = engine.device.clone();
-                let window = raw.clone();
-                tokio::task::spawn_blocking(move || dev.focus(&window)).await??;
-                let mut latest = engine
-                    .observe(matches!(action.target.role.as_str(), "grid" | "ocr"))
-                    .await?;
-                self.known(&mut latest);
-                // What was approved includes the text that is about to be sent.
-                let same = original == latest.identity()
-                    || (!matches!(action.target.role.as_str(), "grid" | "ocr")
-                        && guard::still_there(&before, &latest, &action)
-                        && (!carded || before.field_digest == latest.field_digest));
-                ensure!(
-                    same && guard::injection_region(&latest).is_none()
-                        && (carded || !guard::vouched(&latest)),
-                    "Screen changed. Discarded the action."
-                );
-                if matches!(action.target.role.as_str(), "grid" | "ocr") {
-                    ensure!(
-                        f.matches_visual(&latest),
-                        "Visual target changed. Repeat the task."
-                    );
-                }
-                platform::validate(&latest, &action, &engine.lock, self.ticket)?;
+                let approval = std::mem::take(&mut self.asked).or(approval);
+                let carded = approval.is_some();
+                let mut started;
+                // A mouse or key press pauses the run at any moment. A look it
+                // cuts short proves nothing either way, so wait for Resume.
+                let latest = loop {
+                    self.ready().await?;
+                    // Time spent waiting for Resume is not safety work.
+                    started = Instant::now();
+                    let pauses = engine.lock.pauses();
+                    let look = async {
+                        let dev = engine.device.clone();
+                        let window = raw.clone();
+                        tokio::task::spawn_blocking(move || dev.focus(&window)).await??;
+                        let mut latest = engine
+                            .observe(matches!(action.target.role.as_str(), "grid" | "ocr"))
+                            .await?;
+                        self.known(&mut latest);
+                        // What was approved includes the text that is about to be sent.
+                        let same = original == latest.identity()
+                            || (!matches!(action.target.role.as_str(), "grid" | "ocr")
+                                && guard::still_there(&before, &latest, &action)
+                                && (!carded || before.field_digest == latest.field_digest));
+                        ensure!(
+                            same && guard::injection_region(&latest).is_none()
+                                && (carded || !guard::vouched(&latest)),
+                            "Screen changed. Discarded the action."
+                        );
+                        if matches!(action.target.role.as_str(), "grid" | "ocr") {
+                            ensure!(
+                                f.matches_visual(&latest),
+                                "Visual target changed. Repeat the task."
+                            );
+                        }
+                        platform::validate(&latest, &action, &engine.lock, self.ticket)?;
+                        anyhow::Ok(latest)
+                    }
+                    .await;
+                    if !engine.lock.interrupted(pauses) {
+                        break look?;
+                    }
+                    self.ready().await?;
+                    if approval.is_none() {
+                        // Read the same window again: Resume may have moved the focus.
+                        let (dev, window) = (engine.device.clone(), raw.clone());
+                        let _ = tokio::task::spawn_blocking(move || dev.focus(&window)).await;
+                        // Waiting for the user is not the window failing to load.
+                        tries -= 1;
+                        continue 'decide;
+                    }
+                };
+                self.check_card_life(approval)?;
                 self.check_drive_mode()?;
                 f.clocks.safety += elapsed(started);
                 let dev = engine.device.clone();

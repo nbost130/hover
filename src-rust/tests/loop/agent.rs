@@ -3160,3 +3160,51 @@ async fn a_window_still_opening_is_read_again_but_never_forever() {
         assert_eq!(lab.clicks(), usize::from(finishes));
     }
 }
+
+#[tokio::test]
+async fn a_pause_during_the_last_look_sends_the_planner_back_to_the_window() {
+    let lab = Scenario::steps(
+        TestWindow::default(),
+        std::iter::repeat_with(|| click("Refresh Metrics"))
+            .take(6)
+            .chain([done()])
+            .collect(),
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    // The first read is for the planner, the second is the last look.
+    *lab.d.window.interrupt.lock().unwrap() = Some((1, lab.rt.lock.clone()));
+    let job = lab.start(GOAL, Origin::Local);
+    // More pauses than a window that keeps moving is allowed.
+    for pause in 0..5 {
+        assert!(paused(&lab.rt, &job).await, "pause {pause} ended the run");
+        assert_eq!(lab.clicks(), 0);
+        if pause < 4 {
+            *lab.d.window.interrupt.lock().unwrap() = Some((1, lab.rt.lock.clone()));
+        }
+        assert!(lab.rt.resume());
+    }
+    let v = job.await.unwrap().unwrap();
+    assert_eq!((lab.clicks(), &v["verified"]), (1, &Value::Bool(true)));
+    assert_eq!(lab.screens().len(), 7);
+}
+
+#[tokio::test]
+async fn a_planned_action_approved_before_a_pause_is_not_planned_twice() {
+    let lab = Scenario::steps(
+        TestWindow {
+            external: true,
+            ..Default::default()
+        },
+        vec![click("Send Email"), done()],
+    );
+    let job = lab.start("Please click Send Email", Origin::Local);
+    let review = lab.review().await;
+    *lab.d.window.interrupt.lock().unwrap() = Some((0, lab.rt.lock.clone()));
+    lab.rt.respond(&review.nonce, true).unwrap();
+    assert!(paused(&lab.rt, &job).await, "the pause ended the run");
+    assert_eq!(lab.clicks(), 0);
+    assert!(lab.rt.resume());
+    job.await.unwrap().unwrap();
+    assert_eq!(lab.clicks(), 1);
+    assert_eq!(lab.screens().len(), 2);
+}

@@ -1193,6 +1193,7 @@ impl Run<'_> {
                     self.ask_first(c, &f, &action, SENT_BEFORE).await?;
                 }
             }
+            let pauses = engine.lock.pauses();
             let result = match self
                 .execute_agent_action(
                     c,
@@ -1204,9 +1205,12 @@ impl Run<'_> {
                 )
                 .await
             {
-                Err(error) if moved < 3 && error.is::<Moved>() => {
+                Err(error)
+                    if error.is::<Moved>() && (moved < 3 || engine.lock.pauses() != pauses) =>
+                {
                     // Nothing was sent. Read the window again and choose again.
-                    moved += 1;
+                    // Each pause took a Resume, so it is not the window moving.
+                    moved += usize::from(engine.lock.pauses() == pauses);
                     self.log(
                         "observed",
                         "The window changed first",
@@ -1470,6 +1474,7 @@ impl Run<'_> {
             Some(action.target.rect),
         )?;
         let waiting = Instant::now();
+        let approval = self.card_life();
         self.review(Review {
             nonce: Uuid::new_v4().to_string(),
             req_id: self.id.clone(),
@@ -1482,7 +1487,7 @@ impl Run<'_> {
             expires: review_expiry(),
         })
         .await?;
-        self.asked = true;
+        self.asked = Some(approval);
         if let Some(t) = self.tick.as_mut() {
             *t += waiting.elapsed()
         }
@@ -1547,8 +1552,7 @@ impl Run<'_> {
         self.known(f);
         let start = Instant::now();
         let verdict = guard::judge_with(f, s, pick, self.mode, self.origin, false, c.p.client_yolo);
-        // Either card showed the text that is about to be sent.
-        let carded = std::mem::take(&mut self.asked) || matches!(verdict, Verdict::Confirm(_));
+        let mut approval = std::mem::take(&mut self.asked);
         let rect = action.target.rect;
         let title = c.k.redactor.display(&action.label());
         f.clocks.safety = elapsed(start);
@@ -1592,6 +1596,7 @@ impl Run<'_> {
             };
             self.log("review", &title, reason, Some(f), Some(pick), Some(rect))?;
             let waiting = Instant::now();
+            approval = Some(self.card_life());
             self.review(card).await?;
             if let Some(t) = self.tick.as_mut() {
                 *t += waiting.elapsed()
@@ -1602,57 +1607,82 @@ impl Run<'_> {
                 json!({"phase":"target","step":self.step,"rect":rect}),
             );
         }
-        self.ready().await?;
-        let start = Instant::now();
-        let dev = engine.device.clone();
-        let window = f.window.clone();
-        tokio::task::spawn_blocking(move || dev.focus(&window)).await??;
+        // Either card showed the text that is about to be sent.
+        let carded = approval.is_some();
+        let mut start;
         let visual = matches!(action.target.role.as_str(), "ocr" | "grid");
-        let mut latest = self
-            .agent_read(visual, Some((f.window.pid, f.window.id)))
-            .await
-            .map_err(|error| {
-                let retry = error.to_string().starts_with("Focus changed")
-                    && !matches!(verdict, Verdict::Confirm(_));
-                if retry {
-                    Moved.into()
+        // A mouse or key press pauses the run at any moment. A look it cuts
+        // short proves nothing either way, so wait for Resume.
+        let latest = loop {
+            self.ready().await?;
+            // Time spent waiting for Resume is not safety work.
+            start = Instant::now();
+            let pauses = engine.lock.pauses();
+            let look = async {
+                let dev = engine.device.clone();
+                let window = f.window.clone();
+                tokio::task::spawn_blocking(move || dev.focus(&window)).await??;
+                let mut latest = self
+                    .agent_read(visual, Some((f.window.pid, f.window.id)))
+                    .await
+                    .map_err(|error| {
+                        let retry = error.to_string().starts_with("Focus changed")
+                            && !matches!(verdict, Verdict::Confirm(_));
+                        if retry {
+                            Moved.into()
+                        } else {
+                            error
+                        }
+                    })?;
+                self.known(&mut latest);
+                let same = if action.target.role == "GrokComposer" {
+                    // Feeds and counters can refresh independently of this form. The native
+                    // write additionally verifies focus, origin and exact value before Enter.
+                    f.window == latest.window
+                        && super::grok::composer(f)
+                            .zip(super::grok::composer(&latest))
+                            .is_some_and(|(a, b)| {
+                                a.rect == b.rect
+                                    && a.role == b.role
+                                    && a.label == b.label
+                                    && a.rect == action.target.rect
+                            })
+                } else if visual {
+                    latest.identity() == f.identity() && f.matches_visual(&latest)
                 } else {
-                    error
+                    // What was approved includes the text that is about to be sent.
+                    guard::still_there(f, &latest, action)
+                        && (!carded || f.field_digest == latest.field_digest)
+                };
+                // This action was chosen before any new suspicious text appeared, so
+                // discard it. Asking here would approve the text and the old action.
+                // Approved text that came back after an uncarded choice gets a card too.
+                if !same
+                    || guard::injection_region(&latest).is_some()
+                    || (!carded && guard::vouched(&latest))
+                {
+                    // An approval was for the screen on the card. Never carry it over.
+                    ensure!(!matches!(verdict, Verdict::Confirm(_)), Moved.to_string());
+                    return Err(Moved.into());
                 }
-            })?;
-        self.known(&mut latest);
-        let same = if action.target.role == "GrokComposer" {
-            // Feeds and counters can refresh independently of this form. The native
-            // write additionally verifies focus, origin and exact value before Enter.
-            f.window == latest.window
-                && super::grok::composer(f)
-                    .zip(super::grok::composer(&latest))
-                    .is_some_and(|(a, b)| {
-                        a.rect == b.rect
-                            && a.role == b.role
-                            && a.label == b.label
-                            && a.rect == action.target.rect
-                    })
-        } else if visual {
-            latest.identity() == f.identity() && f.matches_visual(&latest)
-        } else {
-            // What was approved includes the text that is about to be sent.
-            guard::still_there(f, &latest, action)
-                && (!carded || f.field_digest == latest.field_digest)
+                let latest = self.check_agent_frame(latest).await?;
+                platform::validate(&latest, action, &engine.lock, self.ticket)?;
+                anyhow::Ok(latest)
+            }
+            .await;
+            if !engine.lock.interrupted(pauses) {
+                break look?;
+            }
+            self.ready().await?;
+            // Grok's procedure has no loop to choose again in, so it looks again here.
+            if approval.is_none() && action.target.role != "GrokComposer" {
+                // Read the same window again: Resume may have moved the focus.
+                let (dev, window) = (engine.device.clone(), f.window.clone());
+                let _ = tokio::task::spawn_blocking(move || dev.focus(&window)).await;
+                return Err(Moved.into());
+            }
         };
-        // This action was chosen before any new suspicious text appeared, so
-        // discard it. Asking here would approve the text and the old action.
-        // Approved text that came back after an uncarded choice gets a card too.
-        if !same
-            || guard::injection_region(&latest).is_some()
-            || (!carded && guard::vouched(&latest))
-        {
-            // An approval was for the screen on the card. Never carry it over.
-            ensure!(!matches!(verdict, Verdict::Confirm(_)), Moved.to_string());
-            return Err(Moved.into());
-        }
-        let latest = self.check_agent_frame(latest).await?;
-        platform::validate(&latest, action, &engine.lock, self.ticket)?;
+        self.check_card_life(approval)?;
         self.check_drive_mode()?;
         f.clocks.safety += elapsed(start);
         // A sent message is looked for against the window just before sending.
