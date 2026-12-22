@@ -39,6 +39,42 @@ pub(super) fn active(p: &Prefs) -> Option<Route> {
 // https://developers.openai.com/api/docs/models/gpt-4.1-mini
 // https://platform.claude.com/docs/en/about-claude/pricing
 const USD: i64 = 1_000_000_000;
+
+/// Everything that differs between the two credit routes. Model names and
+/// prices live here and nowhere else in the routing code.
+struct Rate {
+    provider: &'static str,
+    label: &'static str,
+    vessel: Vessel,
+    model: &'static str,
+    /// Nanodollars per token.
+    input: i64,
+    output: i64,
+    /// Headroom required before a call: the entire context and capped output,
+    /// or the fixed synthetic fixture (text only, <=64 KiB plus protocol).
+    hold: i64,
+    bench_hold: i64,
+}
+const OPENAI: Rate = Rate {
+    provider: "openai",
+    label: "GPT-4.1 mini · OpenAI API",
+    vessel: Vessel::Openai,
+    model: "gpt-4.1-mini",
+    input: 400,
+    output: 1600,
+    hold: 500_000_000,
+    bench_hold: 40_000_000,
+};
+const ANTHROPIC: Rate = Rate {
+    provider: "anthropic",
+    label: "Sonnet 4.6 · Claude API",
+    vessel: Vessel::Anthropic,
+    model: "claude-sonnet-4-6",
+    input: 3000,
+    output: 15000,
+    hold: 4 * USD,
+    bench_hold: 300_000_000,
+};
 const WINDOW: i64 = 31 * 86400;
 fn ledger() -> PathBuf {
     data_dir().join("credit-routing.sqlite")
@@ -60,28 +96,29 @@ fn initialize(db: &Connection) -> Result<()> {
     Ok(())
 }
 impl Route {
-    pub(crate) fn name(self) -> &'static str {
+    fn rate(self) -> &'static Rate {
         match self {
-            Self::Interactive => "openai",
-            Self::Desktop => "anthropic",
+            Self::Interactive => &OPENAI,
+            Self::Desktop => &ANTHROPIC,
         }
+    }
+    pub(crate) fn name(self) -> &'static str {
+        self.rate().provider
     }
     pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Interactive => "GPT-4.1 mini · OpenAI API",
-            Self::Desktop => "Sonnet 4.6 · Claude API",
-        }
+        self.rate().label
     }
     pub(super) fn prefs(self) -> Prefs {
-        Prefs {
-            vessel: match self {
-                Self::Interactive => Vessel::Openai,
-                Self::Desktop => Vessel::Anthropic,
-            },
-            openai_model: "gpt-4.1-mini".into(),
-            anthropic_model: "claude-sonnet-4-6".into(),
+        let rate = self.rate();
+        let mut prefs = Prefs {
+            vessel: rate.vessel,
             ..Prefs::default()
+        };
+        match self {
+            Self::Interactive => prefs.openai_model = rate.model.into(),
+            Self::Desktop => prefs.anthropic_model = rate.model.into(),
         }
+        prefs
     }
     fn binding(self, k: &Keys) -> Result<Vec<u8>> {
         ensure!(
@@ -94,30 +131,26 @@ impl Route {
         let field = |key: &str| i64::try_from(usage[key].as_u64()?).ok();
         let mut input = field("input_tokens")?;
         let output = field("output_tokens")?;
-        let (i, o) = match self {
-            Self::Interactive => (400, 1600),
-            Self::Desktop => {
-                for key in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
-                    if !usage[key].is_null() {
-                        input = input.checked_add(field(key)?)?;
-                    }
+        if self == Self::Desktop {
+            for key in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
+                if !usage[key].is_null() {
+                    input = input.checked_add(field(key)?)?;
                 }
-                (3000, 15000)
             }
-        };
+        }
         if input == 0 || output == 0 {
             return None;
         }
-        input.checked_mul(i)?.checked_add(output.checked_mul(o)?)
+        let rate = self.rate();
+        input
+            .checked_mul(rate.input)?
+            .checked_add(output.checked_mul(rate.output)?)
     }
     fn hold(self, bench: bool) -> i64 {
-        // Production covers the entire context and capped output. The fixed
-        // synthetic fixture is text only, <=64 KiB plus protocol overhead.
-        match (self, bench) {
-            (Self::Interactive, true) => 40_000_000,
-            (Self::Desktop, true) => 300_000_000,
-            (Self::Interactive, false) => 500_000_000,
-            (Self::Desktop, false) => 4 * USD,
+        if bench {
+            self.rate().bench_hold
+        } else {
+            self.rate().hold
         }
     }
     fn reserve(self, db: &mut Connection, binding: &[u8], bench: bool, at: i64) -> Result<i64> {
@@ -236,6 +269,37 @@ mod tests {
         r.reserve(&mut db, b"a", true, 122)?;
         assert!(r.reserve(&mut db, b"a", true, 183).is_err());
         Ok(())
+    }
+    #[test]
+    fn one_table_names_and_prices_both_routes() {
+        for (route, rate) in [(Route::Interactive, &OPENAI), (Route::Desktop, &ANTHROPIC)] {
+            assert_eq!(route.name(), rate.provider);
+            assert_eq!(route.label(), rate.label);
+            assert!(route.prefs().executor().contains(rate.model));
+            let usage = json!({"input_tokens":7,"output_tokens":3});
+            assert_eq!(route.price(&usage), Some(7 * rate.input + 3 * rate.output));
+        }
+        // The values the table replaced.
+        assert_eq!(OPENAI.model, "gpt-4.1-mini");
+        assert_eq!(ANTHROPIC.model, "claude-sonnet-4-6");
+        assert_eq!((OPENAI.input, OPENAI.output), (400, 1600));
+        assert_eq!((ANTHROPIC.input, ANTHROPIC.output), (3000, 15000));
+        assert_eq!((OPENAI.hold, OPENAI.bench_hold), (500_000_000, 40_000_000));
+        assert_eq!(
+            (ANTHROPIC.hold, ANTHROPIC.bench_hold),
+            (4 * USD, 300_000_000)
+        );
+        // No model name or price is written a second time outside the table.
+        let code = include_str!("credits.rs");
+        let code = code.split("#[cfg(test)]\nmod tests").next().unwrap();
+        for literal in [
+            r#""gpt-4.1-mini""#,
+            r#""claude-sonnet-4-6""#,
+            "15000",
+            "1600,",
+        ] {
+            assert_eq!(code.matches(literal).count(), 1, "{literal}");
+        }
     }
     #[test]
     fn usage_requires_complete_positive_counts() {
