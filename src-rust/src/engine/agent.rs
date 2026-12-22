@@ -598,6 +598,7 @@ impl Run<'_> {
                     spans: f.spans.clone(),
                     document: f.document,
                     x_page: f.x_page.clone(),
+                    address: f.address.clone(),
                     field_values: f.field_values.clone(),
                     field_digest: f.field_digest.clone(),
                     visual_digest: f.visual_digest.clone(),

@@ -95,6 +95,8 @@ struct Tree {
     document: Option<Rect>,
     #[serde(default)]
     x_page: XPage,
+    #[serde(default)]
+    address: String,
     values: Vec<String>,
     targets: Vec<Target>,
     spans: Vec<Span>,
@@ -238,6 +240,7 @@ impl Native {
         }
         frame.document = ax.document;
         frame.x_page = ax.x_page;
+        frame.address = ax.address;
         frame.targets = ax.targets;
         frame.spans = ax.spans;
         frame.field_values = ax.values;
@@ -274,6 +277,7 @@ impl Native {
             {
                 frame.document = retry.document;
                 frame.x_page = retry.x_page;
+                frame.address = retry.address;
                 frame.targets = retry.targets;
                 frame.spans = retry.spans;
                 frame.field_values = retry.values;
@@ -736,6 +740,7 @@ impl DesktopDriver for Native {
             field_values: ax.values,
             document: ax.document,
             x_page: ax.x_page,
+            address: ax.address,
             spans: ax.spans,
             targets: ax.targets,
             source: "Accessibility".into(),

@@ -138,6 +138,10 @@ pub struct Frame {
     pub document: Option<Rect>,
     #[serde(skip)]
     pub x_page: XPage,
+    /// The address of the page a browser shows, where the platform reports
+    /// one. Local only.
+    #[serde(skip)]
+    pub address: String,
     #[serde(skip)]
     pub observation_ms: f64,
     #[serde(skip)]

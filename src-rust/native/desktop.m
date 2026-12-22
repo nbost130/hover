@@ -1286,6 +1286,8 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
         NSMutableArray *values = [NSMutableArray new];
         NSDictionary *document = nil;
         NSString *xURL = @"";
+        // The page in the first web view, so two pages with one title differ.
+        NSString *address = @"";
         NSUInteger documentDepth = 0;
         NSMutableArray *links = [NSMutableArray new], *pageText = [NSMutableArray new];
         NSMutableArray *postEngagement = [NSMutableArray new];
@@ -1358,6 +1360,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             if (!document && [role isEqualToString:@"AXWebArea"] && visible) {
                 document = box(r);
                 documentDepth = stack.count;
+                address = href;
                 if ([href hasPrefix:@"https://x.com/i/grok"] ||
                     ([href hasPrefix:@"https://x.com/"] && [href containsString:@"/status/"]))
                     xURL = href;
@@ -1487,6 +1490,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             @"title" : validText(attribute((__bridge AXUIElementRef)win, @"AXTitle")),
             @"targets" : targets,
             @"document" : document ?: NSNull.null,
+            @"address" : address,
             @"x_page":@{@"url":xURL,@"links":links,@"text":pageText,@"draft":@(draft),
                         @"post_engagement":postEngagement},
             @"spans" : spans,

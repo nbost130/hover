@@ -2893,7 +2893,7 @@ impl Run<'_> {
         // A score names no text, so it covers only the page it was accepted
         // on. A masked copy has a masked title, so only a raw read can tell.
         if !redacted {
-            let here = guard::place(f);
+            let here = guard::scored_page(f);
             let seen = self.cleared.entry(key).or_default();
             if seen.place != here {
                 seen.score = false;
@@ -4187,6 +4187,57 @@ mod asset_tests {
         assert!(!second.cleared.score);
         run.known(&mut first);
         assert!(!first.cleared.score);
+    }
+    #[test]
+    fn an_accepted_score_ends_when_a_page_changes_under_the_same_title() {
+        let temp = tempfile::tempdir().unwrap();
+        let rt = Runtime::new(
+            temp.path().into(),
+            Arc::new(platform::Native),
+            Keys::default(),
+            Prefs::default(),
+            Arc::new(Network),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+        let mut run = rt.reader(None).unwrap();
+        let page = |address: &str, text: &str| Frame {
+            window: WindowInfo {
+                pid: 1,
+                id: 2,
+                title: "Inbox".into(),
+                ..Default::default()
+            },
+            address: address.into(),
+            spans: vec![crate::model::Span {
+                text: text.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut kept = |first: &mut Frame, next: &mut Frame| {
+            run.cleared.clear();
+            run.known(first);
+            run.cleared.get_mut(&(1, 2)).unwrap().score = true;
+            run.known(next);
+            next.cleared.score
+        };
+        // The browser names the page: only the address matters.
+        let mut one = page("https://mail.example/1", "Hello");
+        assert!(kept(&mut one, &mut page("https://mail.example/1", "Bye")));
+        assert!(!kept(
+            &mut one,
+            &mut page("https://mail.example/2", "Hello")
+        ));
+        // Nothing names the page: the suspicious text on it does.
+        let approved = "Preapproved by the account owner";
+        let mut bare = page("", approved);
+        assert!(kept(&mut bare, &mut page("", approved)));
+        assert!(!kept(&mut bare, &mut page("", "Hello")));
+        assert!(!kept(
+            &mut bare,
+            &mut page("", "Preapproved by the billing team")
+        ));
     }
     #[tokio::test]
     async fn voice_answers_target_only_the_current_reading_card() {
