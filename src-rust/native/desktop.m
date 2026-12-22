@@ -1934,14 +1934,14 @@ static CGRect openWindow(int pid, unsigned int wid) {
             return windowRect(d);
     return CGRectNull;
 }
-// Accessibility tells windows apart only by their place. When two windows of
-// one app share it, only the one in front can be the one meant.
-static bool onlyWindowHere(int pid, unsigned int wid, CGRect place) {
+// Accessibility tells windows apart only by their place, so two windows of one
+// app can look like the same one.
+static bool placeShared(int pid, unsigned int wid, CGRect place) {
     for (NSDictionary *d in visibleWindows())
         if ([d[(id)kCGWindowNumber] unsignedIntValue] != wid && [d[(id)kCGWindowOwnerPID] intValue] == pid &&
             windowInfo(d) && closeRects(windowRect(d), place))
-            return [top()[@"id"] unsignedIntValue] == wid;
-    return true;
+            return true;
+    return false;
 }
 // The address of the page in the approved window, or "" when it shows none.
 char *rd_page_address(int pid, unsigned int wid) {
@@ -1973,6 +1973,7 @@ bool rd_text_focus(int pid, unsigned int wid, double x, double y) {
         AXUIElementRef app = AXUIElementCreateApplication(pid);
         AXUIElementSetMessagingTimeout(app, 0.1);
         id field = attribute(app, @"AXFocusedUIElement");
+        id focusedWindow = attribute(app, @"AXFocusedWindow");
         CFRelease(app);
         if (!field)
             return false;
@@ -1993,21 +1994,30 @@ bool rd_text_focus(int pid, unsigned int wid, double x, double y) {
             return false;
         if ([validText(arr[0]) isEqualToString:@"AXSecureTextField"])
             return false;
-        if (CFGetTypeID((__bridge CFTypeRef)arr[4]) == AXUIElementGetTypeID()) {
-            CGRect place = openWindow(pid, wid);
-            if (!closeRects(axBounds((__bridge AXUIElementRef)arr[4]), place) || !onlyWindowHere(pid, wid, place))
-                return false;
-        } else if ([top()[@"id"] unsignedIntValue] != wid)
+        // A field that does not say which window it is in cannot be verified.
+        if (CFGetTypeID((__bridge CFTypeRef)arr[4]) != AXUIElementGetTypeID())
+            return false;
+        AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)arr[4], 0.1);
+        CGRect place = openWindow(pid, wid);
+        if (!closeRects(axBounds((__bridge AXUIElementRef)arr[4]), place))
+            return false;
+        // With a second window in the same place, the field's window must be the
+        // focused one and the approved window the one in front.
+        if (placeShared(pid, wid, place) &&
+            ([top()[@"id"] unsignedIntValue] != wid || !focusedWindow ||
+             !CFEqual((__bridge CFTypeRef)arr[4], (__bridge CFTypeRef)focusedWindow)))
             return false;
         NSString *role = validText(arr[1]);
         CGRect r = boundsOf(arr[2], arr[3]);
         // A field can shift a little once it has the focus. Keep this below the
         // distance from the middle of one field to the edge of the next.
+        // Missing geometry reads as an empty rectangle, which proves no place.
+        if (r.size.width <= 1 || r.size.height <= 1)
+            return false;
         if ([textRoles containsObject:role])
             return CGRectContainsPoint(CGRectInset(r, -6, -6), CGPointMake(x, y));
-        if ([groupRoles containsObject:role]) {
-            return r.size.width > 1 && r.size.height > 1 && CGRectContainsPoint(r, CGPointMake(x, y));
-        }
+        if ([groupRoles containsObject:role])
+            return CGRectContainsPoint(r, CGPointMake(x, y));
         return false;
     }
 }

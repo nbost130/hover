@@ -2,6 +2,7 @@
 // input. This executable never requests a grant or dispatches an event.
 #import <ApplicationServices/ApplicationServices.h>
 #include <assert.h>
+#import <objc/runtime.h>
 #include <unistd.h>
 
 static bool accessibilityGranted, inputGranted, tapEnabled, failCreate, failRestore;
@@ -32,7 +33,36 @@ static AXError fixtureAttribute(AXUIElementRef el, CFStringRef key, CFTypeRef *v
     *value = CFBridgingRetain(result);
     return kAXErrorSuccess;
 }
+static NSDictionary *fixtureApplication;
+static NSArray *fixtureWindowList;
+static pid_t fixtureFrontPid;
+static AXError fixtureAttributes(AXUIElementRef el, CFArrayRef names, AXCopyMultipleAttributeOptions options,
+                                 CFArrayRef *values) {
+    (void)options;
+    NSDictionary *attrs = (__bridge NSDictionary *)el;
+    NSMutableArray *result = [NSMutableArray array];
+    for (NSString *name in (__bridge NSArray *)names) [result addObject:attrs[name] ?: NSNull.null];
+    *values = CFBridgingRetain(result);
+    return kAXErrorSuccess;
+}
+static AXUIElementRef fixtureApp(pid_t pid) {
+    (void)pid;
+    return (AXUIElementRef)CFBridgingRetain(fixtureApplication ?: @{});
+}
+static AXError fixtureTimeout(AXUIElementRef el, float seconds) {
+    (void)el; (void)seconds;
+    return kAXErrorSuccess;
+}
+static CFArrayRef fixtureWindows(CGWindowListOption option, CGWindowID window) {
+    (void)option; (void)window;
+    return CFBridgingRetain(fixtureWindowList ?: @[]);
+}
 #define AXUIElementCopyAttributeValue fixtureAttribute
+#define AXUIElementCopyMultipleAttributeValues fixtureAttributes
+#define AXUIElementCreateApplication fixtureApp
+#define AXUIElementSetMessagingTimeout fixtureTimeout
+#define AXUIElementGetTypeID CFDictionaryGetTypeID
+#define CGWindowListCopyWindowInfo fixtureWindows
 #define AXIsProcessTrusted() accessibilityGranted
 #define CGPreflightListenEventAccess() inputGranted
 #define CGPreflightScreenCaptureAccess() false
@@ -101,6 +131,73 @@ static void checkWindows(void) {
     assert(!standardWindowForBounds(owner, front));
 }
 
+// Stands in for the frontmost application.
+@interface RDFixtureFront : NSObject
+@end
+@implementation RDFixtureFront
+- (pid_t)processIdentifier {
+    return fixtureFrontPid;
+}
+@end
+
+static NSDictionary *element(NSString *role, CGRect r, NSDictionary *more) {
+    NSMutableDictionary *result = [@{
+        @"AXRole": role,
+        @"AXPosition": CFBridgingRelease(AXValueCreate(kAXValueCGPointType, &r.origin)),
+        @"AXSize": CFBridgingRelease(AXValueCreate(kAXValueCGSizeType, &r.size))
+    } mutableCopy];
+    [result addEntriesFromDictionary:more ?: @{}];
+    return result;
+}
+
+static NSDictionary *listed(unsigned int wid, CGRect r) {
+    return @{
+        (id)kCGWindowNumber: @(wid), (id)kCGWindowOwnerPID: @(fixtureFrontPid), (id)kCGWindowLayer: @0,
+        (id)kCGWindowAlpha: @1, (id)kCGWindowOwnerName: @"Fixture",
+        (id)kCGWindowBounds: CFBridgingRelease(CGRectCreateDictionaryRepresentation(r))
+    };
+}
+
+static void useFrontFixture(void) {
+    Method front = class_getInstanceMethod(object_getClass(NSWorkspace.sharedWorkspace),
+                                           @selector(frontmostApplication));
+    method_setImplementation(front, imp_implementationWithBlock(^id(id workspace) {
+        (void)workspace;
+        return [RDFixtureFront new];
+    }));
+    fixtureFrontPid = getpid() + 4;
+}
+
+static void checkTypingFocus(void) {
+    useFrontFixture();
+    atomic_store(&listening, true);
+    CGRect place = CGRectMake(0, 0, 800, 600), box = CGRectMake(10, 10, 200, 30);
+    NSDictionary *window = element(@"AXWindow", place, @{@"AXTitle": @"One"});
+    NSDictionary *field = element(@"AXTextField", box, @{@"AXWindow": window});
+    fixtureWindowList = @[listed(7, place)];
+    fixtureApplication = @{@"AXFocusedUIElement": field, @"AXFocusedWindow": window};
+    assert(rd_text_focus(fixtureFrontPid, 7, 20, 20));
+    assert(!rd_text_focus(fixtureFrontPid, 7, 20, 200));
+
+    // No window named by the field.
+    fixtureApplication = @{@"AXFocusedUIElement": element(@"AXTextField", box, nil), @"AXFocusedWindow": window};
+    assert(!rd_text_focus(fixtureFrontPid, 7, 20, 20));
+    // No geometry, with the point where an empty rectangle would be.
+    fixtureApplication = @{
+        @"AXFocusedUIElement": @{@"AXRole": @"AXTextField", @"AXWindow": window}, @"AXFocusedWindow": window};
+    assert(!rd_text_focus(fixtureFrontPid, 7, 0, 0));
+
+    // A second window in the same place: the field must be in the focused one.
+    fixtureWindowList = @[listed(7, place), listed(8, place)];
+    fixtureApplication = @{@"AXFocusedUIElement": field, @"AXFocusedWindow": window};
+    assert(rd_text_focus(fixtureFrontPid, 7, 20, 20));
+    assert(!rd_text_focus(fixtureFrontPid, 8, 20, 20));
+    fixtureApplication = @{@"AXFocusedUIElement": field,
+                           @"AXFocusedWindow": element(@"AXWindow", place, @{@"AXTitle": @"Two"})};
+    assert(!rd_text_focus(fixtureFrontPid, 7, 20, 20));
+    atomic_store(&listening, false);
+}
+
 int main(void) {
     @autoreleasepool {
         checkWindows();
@@ -127,6 +224,7 @@ int main(void) {
         assert(!requiresSystemHitTest(23, display, display, nc, @"/tmp/NotificationCenter.app"));
         assert(!requiresSystemHitTest(23, display, display, @"other", ncPath));
         assert(!requiresSystemHitTest(22, display, display, nc, ncPath));
+        checkTypingFocus();
         rd_listen(pauseTask);
         assert(!created && !rd_drive_ready() && !(rd_permissions() & 22));
         inputGranted = failCreate = true;

@@ -145,6 +145,8 @@ fn same_destination(win: &WindowInfo, current: &WindowInfo, page: &str, now: &st
         && current.pid == win.pid
         && current.bounds == win.bounds
         && page == now
+        // A browser always shows a page, so no address means it was not read.
+        && !(page.is_empty() && crate::navigation::is_browser(&win.app))
         && (current.title.is_empty() || current.title == win.title)
 }
 /// Reading the address is slow, so it comes first: the focus and window checks
@@ -453,6 +455,13 @@ fn typing_stops_when_the_window_or_page_is_not_the_approved_one() {
     let page = "https://mail.example/inbox";
     assert!(same_destination(&before, &before, page, page));
     assert!(same_destination(&before, &before, "", ""));
+    // Two unread addresses in a browser are not the same page.
+    let browser = WindowInfo {
+        app: "Safari".into(),
+        ..before.clone()
+    };
+    assert!(same_destination(&browser, &browser, page, page));
+    assert!(!same_destination(&browser, &browser, "", ""));
     for now in ["https://mail.example/drafts", ""] {
         assert!(!same_destination(&before, &before, page, now));
     }
