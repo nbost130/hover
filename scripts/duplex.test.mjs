@@ -181,6 +181,22 @@ test('Duplex replies on inbound events channel, honors mute and never issues a t
     ['function_result', 'function_result', 'function_result', 'interaction.complete'],
   )
 })
+test('Duplex passes on a known local reason as an error, never a rejected message', async (t) => {
+  const reason = 'The user stopped or cancelled this task.'
+  const { peer, pcs } = rig(t, async (op, data) => {
+    if (op !== 'voice_tool') return { sdp: 'answer' }
+    if (data.callId === 'known') return { error: reason }
+    throw 'private window title'
+  })
+  await peer.attach()
+  peer.setMuted(false)
+  const task = { name: 'run_desktop_task', arguments: { goal: 'sea' } }
+  await peer.invoke({ ...task, call_id: 'known' })
+  await peer.invoke({ ...task, call_id: 'unknown' })
+  const [known, unknown] = pcs[0].remote.output
+  assert.deepEqual([known.is_error, known.result], [true, { error: reason }])
+  assert.deepEqual([unknown.is_error, unknown.result], [true, { error: 'Tool stopped or unavailable' }])
+})
 test('A drain is scoped to the old leg, reuses one local session and preserves mute', async (t) => {
   const { peer, pcs, mic, received } = rig(t)
   await peer.attach()

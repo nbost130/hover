@@ -251,6 +251,8 @@ export class DuplexPeer {
     try {
       if (!tools.has(name) || (name !== stop && this.muted)) throw Error()
       reply.result = await this.send('voice_tool', { id: this.id, callId, name, args: args ?? {} })
+      // A known local failure comes back as one fixed sentence.
+      reply.is_error = Boolean(reply.result?.error)
     } catch {
       reply.is_error = true
       reply.result = { error: 'Tool stopped or unavailable' }
