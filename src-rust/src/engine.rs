@@ -336,6 +336,8 @@ struct Run<'a> {
     workflow_uncertain: bool,
     /// A card was answered for the action about to be sent.
     asked: bool,
+    /// The app a planned step started in, kept if the task falls back to the loop.
+    began_in: Option<u32>,
     workflow_parent: Option<String>,
     cleared: HashMap<(u32, u64), Cleared>,
 }
@@ -1875,6 +1877,7 @@ impl Runtime {
             workflow_steps: Vec::new(),
             workflow_uncertain: false,
             asked: false,
+            began_in: None,
             workflow_parent: None,
             cleared: HashMap::new(),
         })
@@ -2303,6 +2306,7 @@ impl Runtime {
             workflow_steps: Vec::new(),
             workflow_uncertain: false,
             asked: false,
+            began_in: None,
             workflow_parent: None,
             cleared: HashMap::new(),
         };
@@ -3675,6 +3679,7 @@ impl Run<'_> {
                         == &(f.window.id, f.window.pid),
                     "Target window changed. Start a new task."
                 );
+                self.began_in.get_or_insert(f.window.pid);
                 f = self.clear_screen(f).await?;
                 let raw = f.window.clone();
                 let before = Frame {

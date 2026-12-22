@@ -391,7 +391,9 @@ impl Run<'_> {
             history: vec![],
             actions: HashMap::new(),
             launches: HashSet::new(),
-            apps: HashSet::new(),
+            // A planned step may already have read one app. Another app that
+            // takes the front before this loop looks is not the starting app.
+            apps: self.began_in.into_iter().collect(),
             item: None,
             expected: None,
             looked_up: None,
@@ -560,7 +562,7 @@ impl Run<'_> {
             if let Some(f) = &observed {
                 let front = (f.window.pid, f.window.id);
                 expected = Some(front);
-                if apps.is_empty() {
+                if apps.is_empty() && launches.is_empty() {
                     apps.insert(front.0);
                 } else if !apps.contains(&front.0) && !names_app(goal, &f.window.app) {
                     // Another app took the front by itself. Nothing in it
@@ -971,7 +973,11 @@ impl Run<'_> {
                         );
                     }
                     expected = Some((pid, 0));
-                    apps.insert(pid);
+                    // Opening an app nobody named or approved is not a yes to
+                    // reading it. Without a launch card, `ask_app` asks next.
+                    if explicit || !self.mode.bypasses_review(self.origin) {
+                        apps.insert(pid);
+                    }
                     last_verified = receipt.value["verified"] == true;
                     lost = 0;
                     count += 1;

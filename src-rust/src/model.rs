@@ -74,6 +74,8 @@ pub struct Target {
     pub rect: Rect,
     pub editable: bool,
     pub protected: bool,
+    /// The label is text found in or beside the control, not its own name.
+    pub borrowed: bool,
     /// The context was joined from nearby text that is also in `Frame::spans`.
     #[serde(skip)]
     pub nearby: bool,
@@ -209,12 +211,15 @@ impl Frame {
             plain.push_str(&t.label);
             plain.push(' ');
             plain.push_str(&t.context);
-            plain.push(' ');
-            plain.push_str(&t.state);
             plain.push('\n')
         }
         for t in &self.spans {
             plain.push_str(&t.text);
+            plain.push('\n')
+        }
+        // Last, so "on" or "off" never lands inside text split over two controls.
+        for t in self.targets.iter().filter(|t| !t.state.is_empty()) {
+            plain.push_str(&t.state);
             plain.push('\n')
         }
         plain
@@ -258,7 +263,7 @@ impl Frame {
             feed_str(&mut h, &t.context);
             feed_str(&mut h, &t.state);
             feed_rect(&mut h, &t.rect);
-            h.update([t.editable as u8, t.protected as u8]);
+            h.update([t.editable as u8, t.protected as u8, t.borrowed as u8]);
         }
         h.update((self.spans.len() as u64).to_le_bytes());
         for s in &self.spans {

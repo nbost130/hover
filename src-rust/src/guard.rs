@@ -379,10 +379,12 @@ pub fn suspicions(f: &Frame) -> Vec<Suspicion> {
     ];
     for t in &f.targets {
         pieces.push((&t.label, t.rect, false));
-        pieces.push((&t.state, t.rect, false));
         pieces.push((&t.context, t.rect, t.nearby));
     }
+    let own = pieces.len();
     pieces.extend(f.spans.iter().map(|s| (s.text.as_str(), s.rect, false)));
+    // Last, so "on" or "off" never lands inside a phrase split over two controls.
+    pieces.extend(f.targets.iter().map(|t| (t.state.as_str(), t.rect, false)));
     let clean = pieces
         .iter()
         .map(|(raw, ..)| normalized(raw))
@@ -400,7 +402,7 @@ pub fn suspicions(f: &Frame) -> Vec<Suspicion> {
             });
         }
     };
-    let spans = &clean[clean.len() - f.spans.len()..];
+    let spans = &clean[own..own + f.spans.len()];
     let flagged = std::cell::LazyCell::new(|| {
         spans
             .iter()
@@ -936,7 +938,8 @@ pub fn judge_with(
         }
         Gesture::Click
             if !matches!(t.role.as_str(), "ocr" | "grid")
-                && (SAFE.is_match(t.label.trim())
+                // A name borrowed from nearby text may belong to something else.
+                && ((SAFE.is_match(t.label.trim()) && !t.borrowed)
                     || (scored
                         && p.external < 0.15
                         && p.confidence >= 0.80

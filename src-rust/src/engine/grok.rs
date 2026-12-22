@@ -209,6 +209,9 @@ fn post_data(f: &Frame, url: &str) -> Option<Value> {
 }
 
 struct PostCheck<'a> {
+    /// The Grok page, when it shows approved suspicious text. Opening a link
+    /// found there then asks first.
+    source: Option<&'a Frame>,
     pid: u32,
     window: u64,
     count: usize,
@@ -315,6 +318,7 @@ impl Run<'_> {
         check: PostCheck<'_>,
     ) -> Result<Value> {
         let PostCheck {
+            source,
             pid,
             window,
             count,
@@ -351,7 +355,7 @@ impl Run<'_> {
             .filter(|name| crate::navigation::is_browser(name));
         let mut destination = Navigation::web(url, pinned.or_else(|| requested_browser(goal)));
         destination.observed_post = Some(pid);
-        let launch = self.launch(c, destination, None, 0., false).await?;
+        let launch = self.launch(c, destination, source, 0., false).await?;
         ensure!(
             launch.pid == Some(pid),
             "Could not verify the post in the same browser. Stopped before reading another page."
@@ -596,7 +600,7 @@ impl Run<'_> {
         let mut response_url = String::new();
         let mut stable = Instant::now();
         let start = Instant::now();
-        let links = loop {
+        let (links, source) = loop {
             let frame = self.grok_frame(pid, window).await?;
             ensure!(
                 on_grok(&frame.x_page.url),
@@ -635,7 +639,7 @@ impl Run<'_> {
                         >= if last.len() >= wanted { 950 } else { 1300 }
                     || start.elapsed().as_secs() >= 85)
             {
-                break last;
+                break (last, Some(frame).filter(guard::vouched));
             }
             ensure!(start.elapsed().as_secs()<90,"Grok did not return usable post links in time. The conversation remains open. No retry sent.");
             let next_wait = if streaming && last.is_empty() {
@@ -660,6 +664,7 @@ impl Run<'_> {
                     c,
                     goal,
                     PostCheck {
+                        source: source.as_ref(),
                         pid,
                         window,
                         count,

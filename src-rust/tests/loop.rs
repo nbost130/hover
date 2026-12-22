@@ -38,6 +38,8 @@ struct TestWindow {
     opens_window: bool,
     /// The text waiting in the window's field was changed.
     edited: AtomicBool,
+    /// Another app has taken the front.
+    replaced: AtomicBool,
 }
 impl DesktopDriver for TestWindow {
     fn supports(&self) -> reflexdesk::platform::Capabilities {
@@ -92,6 +94,11 @@ impl DesktopDriver for TestWindow {
             "draft"
         }
         .into();
+        if self.replaced.load(SeqCst) {
+            f.window.id = 99;
+            f.window.pid = 77;
+            f.window.app = "Mail".into();
+        }
         let sent = self.writes.load(SeqCst) > 0;
         let read = if sent {
             self.post_reads.fetch_add(1, SeqCst)
@@ -594,6 +601,28 @@ async fn approval_is_single_use_and_bound_to_action() {
     assert_eq!(lab.count(), 1);
     assert!(lab.start(Origin::Local).await.unwrap().is_err());
     assert_eq!(lab.count(), 1)
+}
+#[tokio::test]
+async fn a_discarded_step_does_not_adopt_the_app_that_took_the_front() {
+    let lab = Lab::new(
+        TestWindow {
+            external: true,
+            ..Default::default()
+        },
+        0,
+        false,
+    );
+    let job = lab.start(Origin::Local);
+    let card = lab.pending().await;
+    lab.d.replaced.store(true, SeqCst);
+    lab.rt.respond(&card.nonce, true).unwrap();
+    // The step is dropped and Hover looks again. The new app needs its own yes.
+    let next = lab.pending().await;
+    assert!(next.reason.contains("different app"), "{}", next.reason);
+    assert!(next.label.contains("Mail"), "{}", next.label);
+    lab.rt.respond(&next.nonce, false).unwrap();
+    assert!(job.await.unwrap().is_err());
+    assert_eq!(lab.count(), 0);
 }
 #[tokio::test]
 async fn moved_target_discards_approval() {

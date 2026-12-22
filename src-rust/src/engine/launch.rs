@@ -232,6 +232,7 @@ impl Run<'_> {
                 latest.window.id == before.window.id && latest.window.pid == before.window.pid;
             ensure!(
                 (same || !reviewed)
+                    && (reviewed || !guard::vouched(&latest))
                     && !latest.restricted
                     && !guard::private_frame(&latest)
                     && guard::injection_region(&latest).is_none(),

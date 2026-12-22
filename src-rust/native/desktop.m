@@ -1413,7 +1413,8 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                         @"role" : @"AXRow",
                         @"label" : label,
                         @"rect" : box(r),
-                        @"editable" : @NO
+                        @"editable" : @NO,
+                        @"borrowed" : @YES
                     }];
                 unnamedRow = NO;
             }
@@ -1479,7 +1480,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             if (name.length && targets.count < 240)
                 [targets addObject:@{
                     @"role" : item[@"role"], @"label" : name, @"rect" : at,
-                    @"editable" : @NO, @"state" : item[@"state"]
+                    @"editable" : @NO, @"state" : item[@"state"], @"borrowed" : @YES
                 }];
         }
         return encoded(@{
