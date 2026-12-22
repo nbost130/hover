@@ -39,7 +39,8 @@ extern "C" {
     fn rd_listen(handler: extern "C" fn(bool));
     fn rd_focus(pid: i32, wid: u32) -> bool;
     fn rd_grok_prompt(pid: i32, chars: *const u16, count: i32, insert: bool) -> i32;
-    fn rd_text_focus(pid: i32, x: f64, y: f64) -> bool;
+    fn rd_text_focus(pid: i32, wid: u32, x: f64, y: f64) -> bool;
+    fn rd_page_address(pid: i32, wid: u32) -> *mut c_char;
     fn rd_hit(pid: i32, wid: u32, x: f64, y: f64) -> i32;
     fn rd_post_info(pid: i32) -> *mut c_char;
     fn rd_window_private(pid: i32, x: f64, y: f64, w: f64, h: f64) -> bool;
@@ -131,6 +132,20 @@ pub(crate) fn region() -> String {
 }
 fn top() -> Result<WindowInfo> {
     decode(unsafe { rd_top() }).context("Focus a desktop window first")
+}
+fn page_address(win: &WindowInfo) -> String {
+    let [address] =
+        decode::<[String; 1]>(unsafe { rd_page_address(win.pid as i32, win.id as u32) })
+            .unwrap_or_default();
+    address
+}
+/// The approved window still shows the approved page after the field was clicked.
+fn same_destination(win: &WindowInfo, current: &WindowInfo, page: &str, now: &str) -> bool {
+    current.id == win.id
+        && current.pid == win.pid
+        && current.bounds == win.bounds
+        && page == now
+        && (current.title.is_empty() || current.title == win.title)
 }
 fn check_hit(win: &WindowInfo, x: f64, y: f64) -> Result<()> {
     match unsafe { rd_hit(win.pid as i32, win.id as u32, x, y) } {
@@ -384,6 +399,45 @@ fn rescan_only_after_title_change_in_the_same_window() {
     ));
     end.bounds.x += 1.;
     assert!(!title_change_only(&before, &end));
+}
+
+#[test]
+fn typing_stops_when_the_window_or_page_is_not_the_approved_one() {
+    let before = WindowInfo {
+        id: 3,
+        pid: 1,
+        title: "Inbox".into(),
+        ..Default::default()
+    };
+    let page = "https://mail.example/inbox";
+    assert!(same_destination(&before, &before, page, page));
+    assert!(same_destination(&before, &before, "", ""));
+    for now in ["https://mail.example/drafts", ""] {
+        assert!(!same_destination(&before, &before, page, now));
+    }
+    for other in [
+        WindowInfo {
+            id: 4,
+            ..before.clone()
+        },
+        WindowInfo {
+            pid: 2,
+            ..before.clone()
+        },
+        WindowInfo {
+            title: "Drafts".into(),
+            ..before.clone()
+        },
+        WindowInfo {
+            bounds: Rect {
+                x: 1.,
+                ..before.bounds
+            },
+            ..before.clone()
+        },
+    ] {
+        assert!(!same_destination(&before, &other, page, page));
+    }
 }
 
 impl DesktopDriver for Native {
@@ -1062,6 +1116,9 @@ impl DesktopDriver for Native {
                 key(code, cmd, &[])?;
             }
             Gesture::Type { text, submit } => {
+                let page = page_address(win);
+                // Reading the address takes time. Check the point again.
+                check_hit(win, x, y)?;
                 click(1)?;
                 if action.target.role == "GrokComposer" {
                     thread::sleep(Duration::from_millis(25));
@@ -1129,7 +1186,7 @@ impl DesktopDriver for Native {
                         if !lock.live(t) {
                             return false;
                         }
-                        if unsafe { rd_text_focus(win.pid as i32, x, y) } {
+                        if unsafe { rd_text_focus(win.pid as i32, win.id as u32, x, y) } {
                             return true;
                         }
                     }
@@ -1138,10 +1195,7 @@ impl DesktopDriver for Native {
                 ensure!(focused(), "Typing destination is not a verified text field");
                 let current = top()?;
                 ensure!(
-                    current.id == win.id
-                        && current.pid == win.pid
-                        && current.bounds == win.bounds
-                        && (current.title.is_empty() || current.title == win.title),
+                    same_destination(win, &current, &page, &page_address(win)),
                     "Typing destination changed"
                 );
                 let mut batch = Vec::with_capacity(16);

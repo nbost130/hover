@@ -1924,7 +1924,48 @@ int rd_grok_prompt(int pid, const uint16_t *chars, int count, bool insert) {
         return 1;
     }
 }
-bool rd_text_focus(int pid, double x, double y) {
+static BOOL closeRects(CGRect a, CGRect b) {
+    return fabs(a.origin.x - b.origin.x) <= 4 && fabs(a.origin.y - b.origin.y) <= 4 &&
+           fabs(a.size.width - b.size.width) <= 4 && fabs(a.size.height - b.size.height) <= 4;
+}
+static CGRect openWindow(int pid, unsigned int wid) {
+    for (NSDictionary *d in visibleWindows())
+        if ([d[(id)kCGWindowNumber] unsignedIntValue] == wid && [d[(id)kCGWindowOwnerPID] intValue] == pid)
+            return windowRect(d);
+    return CGRectNull;
+}
+// Accessibility tells windows apart only by their place. When two windows of
+// one app share it, only the one in front can be the one meant.
+static bool onlyWindowHere(int pid, unsigned int wid, CGRect place) {
+    for (NSDictionary *d in visibleWindows())
+        if ([d[(id)kCGWindowNumber] unsignedIntValue] != wid && [d[(id)kCGWindowOwnerPID] intValue] == pid &&
+            windowInfo(d) && closeRects(windowRect(d), place))
+            return [top()[@"id"] unsignedIntValue] == wid;
+    return true;
+}
+// The address of the page in the approved window, or "" when it shows none.
+char *rd_page_address(int pid, unsigned int wid) {
+    @autoreleasepool {
+        CGRect place = openWindow(pid, wid);
+        AXUIElementRef app = AXUIElementCreateApplication(pid);
+        AXUIElementSetMessagingTimeout(app, 0.1);
+        id window = attribute(app, @"AXFocusedWindow");
+        if (!window || !closeRects(axBounds((__bridge AXUIElementRef)window), place)) {
+            window = nil;
+            for (id other in (NSArray *)attribute(app, @"AXWindows"))
+                if (closeRects(axBounds((__bridge AXUIElementRef)other), place)) {
+                    window = other;
+                    break;
+                }
+        }
+        CFRelease(app);
+        NSString *address = window ? documentAddress((__bridge AXUIElementRef)window) : nil;
+        return encoded(@[ address ?: @"" ]);
+    }
+}
+// The field with the focus must be in the approved window and at the approved
+// place. The click may have opened another window with a field of its own.
+bool rd_text_focus(int pid, unsigned int wid, double x, double y) {
     @autoreleasepool {
         if (!atomic_load(&listening) ||
             NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid)
@@ -1940,7 +1981,7 @@ bool rd_text_focus(int pid, double x, double y) {
         static NSSet *textRoles, *groupRoles;
         static dispatch_once_t focusOnce;
         dispatch_once(&focusOnce, ^{
-            focusAttrs = @[ @"AXSubrole", @"AXRole", @"AXPosition", @"AXSize" ];
+            focusAttrs = @[ @"AXSubrole", @"AXRole", @"AXPosition", @"AXSize", @"AXWindow" ];
             textRoles = [NSSet setWithArray:@[ @"AXTextField", @"AXTextArea", @"AXComboBox", @"AXSearchField" ]];
             groupRoles = [NSSet setWithArray:@[ @"AXWebArea", @"AXGroup" ]];
         });
@@ -1948,15 +1989,23 @@ bool rd_text_focus(int pid, double x, double y) {
         if (AXUIElementCopyMultipleAttributeValues(el, (__bridge CFArrayRef)focusAttrs, 0, &vals) != kAXErrorSuccess || !vals)
             return false;
         NSArray *arr = CFBridgingRelease(vals);
-        if (arr.count < 4)
+        if (arr.count < 5)
             return false;
         if ([validText(arr[0]) isEqualToString:@"AXSecureTextField"])
             return false;
+        if (CFGetTypeID((__bridge CFTypeRef)arr[4]) == AXUIElementGetTypeID()) {
+            CGRect place = openWindow(pid, wid);
+            if (!closeRects(axBounds((__bridge AXUIElementRef)arr[4]), place) || !onlyWindowHere(pid, wid, place))
+                return false;
+        } else if ([top()[@"id"] unsignedIntValue] != wid)
+            return false;
         NSString *role = validText(arr[1]);
+        CGRect r = boundsOf(arr[2], arr[3]);
+        // A field can shift a little once it has the focus. Keep this below the
+        // distance from the middle of one field to the edge of the next.
         if ([textRoles containsObject:role])
-            return true;
+            return CGRectContainsPoint(CGRectInset(r, -6, -6), CGPointMake(x, y));
         if ([groupRoles containsObject:role]) {
-            CGRect r = boundsOf(arr[2], arr[3]);
             return r.size.width > 1 && r.size.height > 1 && CGRectContainsPoint(r, CGPointMake(x, y));
         }
         return false;
