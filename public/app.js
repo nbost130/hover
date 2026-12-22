@@ -1586,6 +1586,8 @@ async function init() {
       if (!event.repeat) $('#composer').requestSubmit()
     })
     compose()
+    // Said after the first view is set, which clears any earlier notice.
+    if (state.shortcut_notice) notify(state.shortcut_notice, true)
   }
   $('#composer').onsubmit = (e) => {
     e.preventDefault()
