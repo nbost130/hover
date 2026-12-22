@@ -34,6 +34,12 @@ static AXError fixtureSet(AXUIElementRef el, CFStringRef key, CFTypeRef value) {
     written = (__bridge id)el;
     return kAXErrorSuccess;
 }
+// The tree read's bulk attribute call. These fixtures need only the window chosen.
+static AXError fixtureAttributes(AXUIElementRef el, CFArrayRef names, AXCopyMultipleAttributeOptions options,
+                                 CFArrayRef *values) {
+    (void)el; (void)names; (void)options; (void)values;
+    return kAXErrorFailure;
+}
 static AXError fixtureElementAt(AXUIElementRef system, float x, float y, AXUIElementRef *element) {
     (void)system; (void)x; (void)y;
     *element = (AXUIElementRef)CFBridgingRetain(@{});
@@ -56,6 +62,7 @@ static CGError fixtureDisplays(CGPoint point, uint32_t max, CGDirectDisplayID *d
 #define CGDisplayBounds(screen) ((void)(screen), CGRectMake(0, 0, 1920, 1080))
 #define AXUIElementCopyAttributeValue fixtureAttribute
 #define AXUIElementSetAttributeValue fixtureSet
+#define AXUIElementCopyMultipleAttributeValues fixtureAttributes
 #define AXUIElementCreateApplication(pid) ((AXUIElementRef)CFBridgingRetain(fixtureApp))
 #define AXUIElementSetMessagingTimeout(element, seconds) ((void)(element))
 #define AXIsProcessTrusted() trusted
@@ -187,6 +194,41 @@ static void checkWindowAction(void) {
     CHECK(!written);
 }
 
+static NSDictionary *titled(NSString *title, NSDictionary *w) {
+    NSMutableDictionary *named = [w mutableCopy];
+    named[@"AXTitle"] = title;
+    return named;
+}
+// The title of the window the tree read picked, or nil when it read none.
+static NSString *titleRead(unsigned wid) {
+    char *json = rd_ax(1234, wid, place.origin.x, place.origin.y, place.size.width, place.size.height, NULL);
+    if (!json) return nil;
+    NSData *data = [NSData dataWithBytesNoCopy:json length:strlen(json) freeWhenDone:YES];
+    return [NSJSONSerialization JSONObjectWithData:data options:0 error:nil][@"title"];
+}
+
+static void checkWindowRead(void) {
+    NSDictionary *front = titled(@"front", ordinary(1)), *asked = titled(@"asked", ordinary(2));
+    use(front, @[front, asked]);
+    CHECK([titleRead(2) isEqual:@"asked"]);
+    // With no ids it picks as the check does: a standard window before a dialog.
+    NSDictionary *dialog = titled(@"dialog", window(0, place, @"AXDialog", buttons(3)));
+    NSDictionary *plain = titled(@"plain", ordinary(0));
+    use(dialog, @[dialog, plain]);
+    CHECK([titleRead(7) isEqual:@"plain"]);
+    // Another known id is not read, at the same bounds or nearly the same.
+    CGRect near = CGRectOffset(place, 20, 0);
+    use(front, @[front]);
+    CHECK(!titleRead(2));
+    NSDictionary *other = titled(@"other", window(1, near, @"AXStandardWindow", buttons(3)));
+    use(other, @[other]);
+    CHECK(!titleRead(2));
+    // A slightly different frame still matches when no id says otherwise.
+    NSDictionary *nudged = titled(@"nudged", window(0, near, @"AXStandardWindow", buttons(3)));
+    use(nudged, @[nudged]);
+    CHECK([titleRead(2) isEqual:@"nudged"]);
+}
+
 static NSDictionary *layered(unsigned wid, pid_t owner, int layer, CGRect at) {
     return @{(id)kCGWindowNumber: @(wid), (id)kCGWindowOwnerPID: @(owner), (id)kCGWindowLayer: @(layer),
              (id)kCGWindowAlpha: @1, (id)kCGWindowBounds: bounds(at)};
@@ -265,6 +307,7 @@ int main(void) {
         checkPrivateWalk();
         checkAskedWindow();
         checkWindowAction();
+        checkWindowRead();
         checkSystemPlanes();
         checkCoveredClicks();
         if (failures) {

@@ -1252,7 +1252,7 @@ bool rd_window_private(int pid, uint32_t wid, double x, double y, double w, doub
         return blocked;
     }
 }
-char *rd_ax(int pid, double x, double y, double w, double h, const char *expectedPost) {
+char *rd_ax(int pid, uint32_t wid, double x, double y, double w, double h, const char *expectedPost) {
     @autoreleasepool {
         if (!AXIsProcessTrusted())
             return NULL;
@@ -1287,29 +1287,20 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                 return NULL;
             bounds = axBounds(window);
         } else {
-            CGRect candidate = win ? axBounds((__bridge AXUIElementRef)win) : CGRectZero;
-            BOOL exact = win && fabs(candidate.origin.x - x) <= 4 && fabs(candidate.origin.y - y) <= 4 &&
-                         fabs(candidate.size.width - w) <= 4 && fabs(candidate.size.height - h) <= 4;
-            if (!exact) {
-                id bestWin = (win && rectIoU(candidate, bounds) >= 0.80) ? win : nil;
-                double bestScore = bestWin ? rectIoU(candidate, bounds) : 0.0;
-                NSArray *windows = attribute(app, @"AXWindows");
-                win = nil;
-                for (id v in windows) {
-                    CGRect frame = axBounds((__bridge AXUIElementRef)v);
-                    if (fabs(frame.origin.x - x) <= 4 && fabs(frame.origin.y - y) <= 4 &&
-                        fabs(frame.size.width - w) <= 4 && fabs(frame.size.height - h) <= 4) {
-                        win = v;
-                        break;
-                    }
-                    double iou = rectIoU(frame, bounds);
+            // The window the private check looked at, chosen the same way.
+            win = windowForID(app, wid, bounds);
+            if (!win) {
+                // Some apps report a slightly different frame. A window with
+                // another known id is still another window.
+                double bestScore = 0.0;
+                for (id v in appWindows(app)) {
+                    if (knownWindowID((__bridge AXUIElementRef)v)) continue;
+                    double iou = rectIoU(axBounds((__bridge AXUIElementRef)v), bounds);
                     if (iou > bestScore && iou >= 0.80) {
                         bestScore = iou;
-                        bestWin = v;
+                        win = v;
                     }
                 }
-                if (!win)
-                    win = bestWin;
             }
             CFRelease(app);
         }

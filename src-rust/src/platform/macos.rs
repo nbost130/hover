@@ -38,7 +38,15 @@ extern "C" {
     fn rd_hit(pid: i32, wid: u32, x: f64, y: f64) -> i32;
     fn rd_post_info(pid: i32) -> *mut c_char;
     fn rd_window_private(pid: i32, wid: u32, x: f64, y: f64, w: f64, h: f64) -> bool;
-    fn rd_ax(pid: i32, x: f64, y: f64, w: f64, h: f64, expected: *const c_char) -> *mut c_char;
+    fn rd_ax(
+        pid: i32,
+        wid: u32,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        expected: *const c_char,
+    ) -> *mut c_char;
     fn rd_capture(
         wid: u32,
         x: f64,
@@ -129,8 +137,18 @@ fn capture(win: &WindowInfo, ocr: bool, need_jpeg: bool) -> Result<(Pixels, f64)
 fn tree(win: &WindowInfo) -> (Tree, f64) {
     let b = win.bounds;
     let now = Instant::now();
-    let result = decode(unsafe { rd_ax(win.pid as i32, b.x, b.y, b.w, b.h, std::ptr::null()) })
-        .unwrap_or_default();
+    let result = decode(unsafe {
+        rd_ax(
+            win.pid as i32,
+            win.id as u32,
+            b.x,
+            b.y,
+            b.w,
+            b.h,
+            std::ptr::null(),
+        )
+    })
+    .unwrap_or_default();
     (result, elapsed(now))
 }
 pub(crate) fn region() -> String {
@@ -711,7 +729,7 @@ impl DesktopDriver for Native {
         let _guard = SCAN.lock().unwrap();
         let expected = std::ffi::CString::new(url)?;
         let tree: Option<Tree> =
-            decode(unsafe { rd_ax(pid as i32, 0., 0., 0., 0., expected.as_ptr()) });
+            decode(unsafe { rd_ax(pid as i32, 0, 0., 0., 0., 0., expected.as_ptr()) });
         let info = self.post_info(pid)?;
         if info.document.is_empty() {
             return Ok(None);
