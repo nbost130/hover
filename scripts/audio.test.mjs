@@ -868,3 +868,154 @@ test('Space and Stop silence a reply first, then can only mute a live microphone
     await voice.end()
   }
 })
+
+// A classic Gemini call on the real capture path, with only the browser audio graph faked.
+function geminiHarness(t, missing = []) {
+  const restore = [globalThis.AudioContext, globalThis.AudioWorkletNode]
+  t.after(() => {
+    ;[globalThis.AudioContext, globalThis.AudioWorkletNode] = restore
+  })
+  const clock = { now: 0 }
+  t.mock.method(performance, 'now', () => clock.now)
+  globalThis.AudioContext = class {
+    audioWorklet = { addModule: async () => {} }
+    async resume() {}
+    async close() {}
+    createAnalyser() {
+      return { disconnect() {} }
+    }
+    createMediaStreamSource() {
+      return { connect() {}, disconnect() {} }
+    }
+  }
+  globalThis.AudioWorkletNode = class {
+    port = {}
+    disconnect() {}
+  }
+  const track = { enabled: true, stop() {}, addEventListener() {} }
+  const inputs = [],
+    states = [],
+    asked = []
+  const voice = new Conversation(
+    async (op, data) => {
+      if (op === 'voice_open') return { id: data.id }
+      if (op === 'voice_input') inputs.push(data.kind)
+    },
+    (status) => states.push(status),
+    async ({ audio }) => {
+      const device = audio.deviceId?.exact || ''
+      asked.push(device)
+      if (missing.includes(device)) throw Object.assign(Error(), { name: 'NotFoundError' })
+      return { getAudioTracks: () => [track], getTracks: () => [track] }
+    },
+  )
+  const frame = () => voice.node.port.onmessage({ data: new Int16Array([10]) })
+  return { voice, track, inputs, states, asked, clock, frame }
+}
+
+test('A missing saved microphone starts the default one muted and says so', async (t) => {
+  for (const service of ['gemini', 'gemini4']) {
+    const { voice, track, inputs, states, asked, clock, frame } = geminiHarness(t, ['unplugged'])
+    await voice.start({ voice: service, mic: 'unplugged' })
+    assert.deepEqual(asked, ['unplugged', ''])
+    assert(voice.ready && voice.muted && !track.enabled)
+    assert(states.includes('Saved microphone missing. Default mic muted.'))
+    assert.equal(states.at(-1), 'Muted · default mic')
+    clock.now = WARM_MS
+    frame()
+    voice.receive({ type: 'requested_stop' })
+    voice.receive({ type: 'interrupt' })
+    frame()
+    assert.deepEqual(inputs, [])
+    assert(voice.muted && !track.enabled)
+    // Only the mic control opens it.
+    await voice.toggleMute()
+    frame()
+    assert(!voice.muted && track.enabled)
+    assert.deepEqual(inputs, ['audio'])
+    await voice.end()
+  }
+})
+
+test('A saved microphone that is present still starts live', async (t) => {
+  const { voice, track } = geminiHarness(t)
+  await voice.start({ voice: 'gemini', mic: 'studio' })
+  assert(!voice.muted && track.enabled)
+  await voice.end()
+})
+
+test('Ending a call while the saved microphone is failing never opens the default one', async () => {
+  const asked = []
+  let fail
+  const voice = new Conversation(
+    async () => {},
+    () => {},
+    async ({ audio }) => {
+      asked.push(audio.deviceId?.exact || '')
+      // A second request means the default mic was opened after the call ended.
+      if (!audio.deviceId) return trackFixture()
+      return new Promise((_resolve, reject) => (fail = reject))
+    },
+  )
+  const opening = voice.start({ voice: 'gemini', mic: 'unplugged' })
+  await voice.end()
+  fail(Object.assign(Error(), { name: 'NotFoundError' }))
+  await opening
+  assert.deepEqual(asked, ['unplugged'])
+})
+
+test('A late default microphone for an ended call is released and cannot mute the next call', async () => {
+  const media = trackFixture()
+  let deliver, asking
+  const asked = new Promise((resolve) => (asking = resolve))
+  const voice = new Conversation(
+    async () => {},
+    () => {},
+    async ({ audio }) => {
+      if (audio.deviceId) throw Object.assign(Error(), { name: 'NotFoundError' })
+      asking()
+      return new Promise((resolve) => (deliver = resolve))
+    },
+  )
+  const opening = voice.start({ voice: 'gemini', mic: 'unplugged' })
+  await asked
+  await voice.end()
+  voice.muted = false
+  deliver(media)
+  await opening
+  assert.equal(media.track.stops, 1)
+  assert.equal(voice.muted, false)
+})
+
+test('A processing constraint failure never switches to another mic', async () => {
+  let attempts = 0
+  const voice = new Conversation(
+    async () => {},
+    () => {},
+    async () => {
+      attempts++
+      throw Object.assign(Error(), { name: 'OverconstrainedError', constraint: 'echoCancellation' })
+    },
+  )
+  await assert.rejects(voice.start({ voice: 'gemini', mic: 'studio', direct_mic: true }))
+  assert.equal(attempts, 1)
+})
+
+test('Gemini Live keeps hearing the mic during playback so the user can talk over a reply', async (t) => {
+  for (const service of ['gemini', 'gemini4']) {
+    const { voice, inputs, clock, frame } = geminiHarness(t)
+    await voice.start({ voice: service })
+    clock.now = WARM_MS
+    let playing = true
+    voice.player = { active: () => playing, stop: () => (playing = false), push() {} }
+    voice.receive({ type: 'audio', data: 'reply' })
+    frame()
+    voice.workflowReceipt = {}
+    frame()
+    assert.deepEqual(inputs, ['audio', 'audio'])
+    voice.receive({ type: 'turn' })
+    voice.receive({ type: 'text', role: 'user', text: 'Stop there' })
+    assert(!playing && !voice.muted)
+    await voice.end()
+  }
+})

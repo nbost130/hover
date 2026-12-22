@@ -32,7 +32,8 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms
 // between WebKit and Chromium. Map them by error name to something a person
 // can act on, worded so the interface can offer the right settings button.
 export const savedMicMissing = (error) =>
-  ['OverconstrainedError', 'NotFoundError', 'DevicesNotFoundError'].includes(error?.name)
+  ['NotFoundError', 'DevicesNotFoundError'].includes(error?.name) ||
+  (error?.name === 'OverconstrainedError' && error.constraint === 'deviceId')
 export function micError(error) {
   const text =
     {
@@ -60,6 +61,7 @@ export class Conversation {
     this.open = true
     this.muted = muted
     const epoch = ++this.epoch
+    let mutedStatus = 'Muted'
     const realtime = prefs.voice === 'fish_realtime'
     this.geminiLive = ['gemini', 'gemini4'].includes(prefs.voice)
     this.replyInFlight = this.skipReply = false
@@ -89,13 +91,21 @@ export class Conversation {
           media = await this.capture(constraints(prefs.mic))
         } catch (error) {
           // A saved microphone that is unplugged must not block every call.
+          if (epoch !== this.epoch) return
           if (!prefs.mic || !savedMicMissing(error)) throw micError(error)
           try {
             media = await this.capture(constraints(''))
           } catch (again) {
             throw micError(again)
           }
-          this.update('Saved microphone not found. Using the default one.')
+          if (epoch !== this.epoch) {
+            media.getTracks().forEach((track) => track.stop())
+            return
+          }
+          // A fallback may be a room mic. Never transmit until the user opts in.
+          this.muted = muted = true
+          mutedStatus = 'Muted · default mic'
+          this.update('Saved microphone missing. Default mic muted.')
         }
       }
       if (epoch !== this.epoch) {
@@ -243,7 +253,7 @@ export class Conversation {
           if (muted) {
             clearTimeout(this.setupTimer)
             this.ready = true
-            this.update('Muted')
+            this.update(mutedStatus)
           }
         }
         return
@@ -251,7 +261,7 @@ export class Conversation {
       if (epoch === this.epoch) {
         clearTimeout(this.setupTimer)
         this.ready = true
-        this.update(muted ? 'Muted' : 'Listening')
+        this.update(muted ? mutedStatus : 'Listening')
       }
     } catch (error) {
       if (epoch === this.epoch) {
