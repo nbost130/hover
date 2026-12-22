@@ -222,6 +222,7 @@ function setWidgetView(next, native = false) {
       setWidgetView(previous, true)
       notify('Could not resize controls. Open the console for details.', true)
     })
+  sayShortcutNotice(false, next)
 }
 function scrollToReply() {
   if (widgetView !== 'expanded') return
@@ -1387,6 +1388,8 @@ function event(kind, payload) {
             notify(err, true)
             await send('ack', { reqId, acked: false }).catch(() => {})
           })
+          // The console showed the widget for this. Judge the view it ends in.
+          .finally(() => sayShortcutNotice(true, widgetView))
       }
       break
     case 'fish_voice_restart':

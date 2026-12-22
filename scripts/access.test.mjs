@@ -81,3 +81,16 @@ test('A startup notice waits for a visible widget with room for it, and is said 
   heldNotice(null, (text) => said.push(text))(true, 'compose')
   assert.equal(said.length, 1)
 })
+
+test('A notice revealed in the task view is said on the first view with room for it', () => {
+  const said = []
+  const say = heldNotice('Press Option+Shift+Space', (text) => said.push(text))
+  say(false, 'expanded')
+  say(true, 'compact')
+  for (const view of ['compact', 'pebble', 'rest']) say(false, view)
+  assert.deepEqual(said, [])
+  say(false, 'compose')
+  assert.deepEqual(said, ['Press Option+Shift+Space'])
+  say(true, 'compose')
+  assert.equal(said.length, 1)
+})

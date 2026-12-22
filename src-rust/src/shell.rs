@@ -202,9 +202,6 @@ fn show(app: &AppHandle, name: &str, focus: bool) {
         let _ = w.show();
         if focus {
             let _ = w.set_focus();
-        } else if name == "widget" {
-            // A reveal with focus sends its own event once the view is set.
-            send(app, "widget", "shown", &json!({}));
         }
     }
 }
@@ -608,6 +605,7 @@ fn source_display_picker(app: &AppHandle, nonce: Option<&str>, reference: u32) {
 }
 
 fn display_event(app: &AppHandle, kind: &str, payload: Value) {
+    let mut revealed = false;
     match kind {
         #[cfg(target_os = "macos")]
         "source_display_picker" => {
@@ -654,6 +652,7 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
                     .is_some_and(|w| w.is_visible().unwrap_or(false))
             {
                 show(app, "widget", false);
+                revealed = true;
             }
         }
         "request" if payload["widget"] == true => {
@@ -763,6 +762,10 @@ fn display_event(app: &AppHandle, kind: &str, payload: Value) {
     }
     for name in ["console", "widget"] {
         send(app, name, kind, &payload)
+    }
+    // After the event that sets the view, so the page judges its notice there.
+    if revealed {
+        send(app, "widget", "shown", &json!({}));
     }
 }
 /// Match the console's native frame and first paint to the chosen appearance.
@@ -1290,6 +1293,7 @@ impl Desktop {
                     let was_visible = self.voice_workspace_widget.lock().unwrap().take();
                     if was_visible == Some(true) {
                         show(app, "widget", false);
+                        send(app, "widget", "shown", &json!({}));
                     }
                 }
             }

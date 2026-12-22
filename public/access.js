@@ -88,11 +88,14 @@ export function desktopHint(message) {
 }
 
 // A notice for a widget that may still be hidden. It is said once, the first
-// time the widget is on screen in a view with room for it.
+// time the widget has been shown and is in a view with room for it.
 export function heldNotice(message, say) {
+  let shown = false
   return (visible, view) => {
-    if (!message || !visible || view === 'compact') return
-    say(message)
+    shown ||= visible
+    if (!message || !shown || ['compact', 'rest', 'pebble'].includes(view)) return
+    const text = message
     message = ''
+    say(text)
   }
 }
