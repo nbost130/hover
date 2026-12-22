@@ -31,7 +31,10 @@ test('A missing or busy microphone gets its own plain message and other errors p
 
 test('Only a missing device triggers the fall back to the default microphone', () => {
   const constraint = failure('OverconstrainedError', '')
-  assert.ok(!savedMicMissing(constraint))
+  // A webview may name no constraint at all, or name it with an empty string.
+  assert.ok(savedMicMissing(constraint))
+  constraint.constraint = ''
+  assert.ok(savedMicMissing(constraint))
   constraint.constraint = 'echoCancellation'
   assert.ok(!savedMicMissing(constraint))
   constraint.constraint = 'deviceId'

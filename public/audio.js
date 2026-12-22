@@ -33,7 +33,8 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms
 // can act on, worded so the interface can offer the right settings button.
 export const savedMicMissing = (error) =>
   ['NotFoundError', 'DevicesNotFoundError'].includes(error?.name) ||
-  (error?.name === 'OverconstrainedError' && error.constraint === 'deviceId')
+  // Some webviews leave the constraint blank. The fallback starts muted either way.
+  (error?.name === 'OverconstrainedError' && (!error.constraint || error.constraint === 'deviceId'))
 export function micError(error) {
   const text =
     {
