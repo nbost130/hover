@@ -1830,6 +1830,61 @@ async fn untrusted_or_protected_views_never_reach_the_planner() {
     assert_eq!(lab.screens(), [true]);
 }
 #[tokio::test]
+async fn planner_says_the_input_went_out_when_it_stops_after_it() {
+    for (expected, window, thumbnails) in [
+        (
+            "Input sent. Focus changed, so verification stopped.",
+            TestWindow {
+                stale: true,
+                transient_focus: true,
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            "Protected screen after action. Verification stopped.",
+            TestWindow {
+                protected_after: true,
+                ..Default::default()
+            },
+            false,
+        ),
+        (
+            "Untrusted instruction after action",
+            TestWindow {
+                injection_after: true,
+                ..Default::default()
+            },
+            false,
+        ),
+        // With thumbnails on, the next turn reads the window again.
+        (
+            "Input sent. Focus changed, so verification stopped.",
+            TestWindow {
+                result: true,
+                transient_focus: true,
+                ..Default::default()
+            },
+            true,
+        ),
+    ] {
+        let lab = Scenario::new(
+            Device {
+                window,
+                ..Default::default()
+            },
+            vec![click("Refresh Metrics"), done()],
+            Prefs {
+                thumbnails,
+                ..screen()
+            },
+        );
+        let error = lab.run(GOAL).await.unwrap_err().to_string();
+        assert_eq!(error, expected);
+        assert_eq!(lab.clicks(), 1);
+    }
+}
+#[tokio::test]
 async fn interrupted_approval_rechecks_the_planner_target_before_input() {
     for moved in [false, true] {
         let lab = Scenario::steps(

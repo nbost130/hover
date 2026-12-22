@@ -235,6 +235,22 @@ impl std::fmt::Display for Moved {
     }
 }
 impl std::error::Error for Moved {}
+/// The window checks run before and after input. Once an input is out, the
+/// reason for stopping has to say that it was sent.
+fn after_input(error: anyhow::Error) -> anyhow::Error {
+    match error.to_string().as_str() {
+        "Focus changed. I stopped before working in a different window." => {
+            anyhow::anyhow!("Input sent. Focus changed, so verification stopped.")
+        }
+        "Protected window excluded" => {
+            anyhow::anyhow!("Protected screen after action. Verification stopped.")
+        }
+        "I stopped before sharing an untrusted screen or taking another action." => {
+            anyhow::anyhow!("Untrusted instruction after action")
+        }
+        _ => error,
+    }
+}
 impl Run<'_> {
     pub(super) async fn agent_observation(
         &mut self,
@@ -302,10 +318,15 @@ impl Run<'_> {
             } else if let Some(prev) = cached_after.take() {
                 Some(prev)
             } else {
-                Some(
-                    self.agent_observation(c.p.pixels || c.p.thumbnails, expected)
-                        .await?,
-                )
+                let read = self
+                    .agent_observation(c.p.pixels || c.p.thumbnails, expected)
+                    .await;
+                // `actions` holds the inputs that were sent.
+                Some(if actions.is_empty() {
+                    read?
+                } else {
+                    read.map_err(after_input)?
+                })
             };
             self.tick = Some(Instant::now());
             let clean = observed.as_ref().map(|f| {
@@ -998,7 +1019,8 @@ impl Run<'_> {
             tokio::time::sleep(Duration::from_millis(ms).saturating_sub(start.elapsed())).await;
             let after = self
                 .agent_observation(false, Some((before.window.pid, before.window.id)))
-                .await?;
+                .await
+                .map_err(after_input)?;
             let identity = after.content_identity();
             if after.source.contains("(partial)")
                 || identity == original

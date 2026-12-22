@@ -60,6 +60,7 @@ test('Desktop help recognizes local stop reasons and keeps untrusted text out of
   assert.match(desktopHint('Front window changed during capture'), /finish loading/)
   assert.match(desktopHint('Input sent. Focus changed, so verification stopped.'), /may have worked/)
   assert.match(desktopHint('Untrusted instructions detected'), /safety checks on/)
+  assert.match(desktopHint('Untrusted instruction after action'), /safety checks on/)
   assert.equal(desktopHint(covered + ' <a>click here</a>'), '')
   assert.match(desktopHint('Approval timed out'), /fresh request/)
   assert.match(desktopHint('Screen changed. Discarded the action.'), /finish loading/)

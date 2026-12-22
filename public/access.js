@@ -78,6 +78,7 @@ export function desktopHint(message) {
       return 'The action may have worked. Check the destination for changes before sending anything again.'
     case 'Untrusted instructions detected':
     case 'I stopped before sharing an untrusted screen or taking another action.':
+    case 'Untrusted instruction after action':
       return 'Review the page yourself. Close untrusted content and keep Hover’s safety checks on.'
     case 'Approval timed out':
     case 'Approval expired. Repeat the task.':

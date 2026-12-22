@@ -120,6 +120,19 @@ fn access_error(name: &str, error: &anyhow::Error) -> Option<(&'static str, &'st
                 "input_unconfirmed",
                 "Hover sent one input but could not confirm the result. Do not repeat it or claim it worked. Check the window with inspect_screen and tell the user what you see.",
             )),
+            "Input sent. Focus changed, so verification stopped." => Some((
+                "input_unconfirmed",
+                "Hover sent an input, then stopped checking because the focus changed. The input went out. Do not repeat it or claim it worked. Check with inspect_screen and tell the user what you see.",
+            )),
+            "Protected screen after action. Verification stopped."
+            | "Private screen after action" => Some((
+                "input_unconfirmed",
+                "Hover sent an input, then stopped checking because a protected screen appeared. The input went out. Do not repeat it or claim it worked. Ask the user to check the result.",
+            )),
+            "Untrusted instruction after action" => Some((
+                "input_unconfirmed",
+                "Hover sent an input, then stopped because the screen showed untrusted instructions. The input went out. Do not repeat it or claim it worked. Ask the user to check the page.",
+            )),
             // The sentence names the requested app or page, so match its start.
             other if other.starts_with("Task unfinished. I requested ") => Some((
                 "open_unconfirmed",
@@ -1133,6 +1146,31 @@ mod tests {
             );
             let unexpected = anyhow::anyhow!("{message} private fixture detail");
             assert!(access_error("run_desktop_task", &unexpected).is_none());
+        }
+        for message in [
+            "Input sent. Focus changed, so verification stopped.",
+            "Protected screen after action. Verification stopped.",
+            "Private screen after action",
+            "Untrusted instruction after action",
+        ] {
+            let (code, instruction) =
+                access_error("run_desktop_task", &anyhow::anyhow!(message)).expect(message);
+            assert_eq!(code, "input_unconfirmed", "{message}");
+            assert!(instruction.contains("The input went out"), "{message}");
+            assert!(instruction.contains("Do not repeat it"), "{message}");
+            let unexpected = anyhow::anyhow!("{message} private fixture detail");
+            assert!(access_error("run_desktop_task", &unexpected).is_none());
+        }
+        // The same checks also run before input. Those must not say it went out.
+        for message in [
+            "Focus changed. I stopped before working in a different window.",
+            "Focus changed, run the step again",
+            "Protected window excluded",
+        ] {
+            assert!(
+                access_error("run_desktop_task", &anyhow::anyhow!(message)).is_none(),
+                "{message}"
+            );
         }
         // This message names what was requested. Only the fixed sentence leaves.
         let unopened = anyhow::anyhow!(
