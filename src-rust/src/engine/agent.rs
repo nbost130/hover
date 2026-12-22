@@ -222,6 +222,9 @@ pub(super) fn action_key(f: &Frame, action: &Action) -> String {
         },
         &action.target.label,
         &action.target.role,
+        // "Edit" on one row is not "Edit" on the next. A send or delete is the
+        // same wherever its button has got to.
+        (!commits).then_some(action.target.rect),
         // Return sends whatever was typed.
         if presses_return(action) {
             f.field_digest.as_str()
@@ -1150,11 +1153,13 @@ impl Run<'_> {
             let repeats = !matches!(action.gesture, Gesture::Scroll { .. })
                 && actions.get(&key).is_some_and(|all| {
                     let Some(last) = all.last() else { return false };
-                    if !last.worked {
-                        return true;
-                    }
+                    // Down, Tab or "Next" again is fine once the screen has
+                    // moved on, whether or not the last one could be confirmed.
                     if !commits {
                         return last.screen == now.screen;
+                    }
+                    if !last.worked {
+                        return true;
                     }
                     // The screen always changes after a send or a delete, so
                     // that proves nothing. Accept the answer to "Are you

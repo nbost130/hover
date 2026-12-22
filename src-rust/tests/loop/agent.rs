@@ -51,6 +51,11 @@ struct Device {
     intrudes: bool,
     /// Models a settings switch that keeps its name and place when used.
     switch: bool,
+    /// Models a list that moves on by one with each input, under a "Next"
+    /// button that keeps its name and place.
+    pages: bool,
+    /// Models two rows, each with its own "Edit" button, that show nothing.
+    rows: bool,
     /// Models the text field losing the focus, before or after some typing.
     interrupted: Mutex<Option<bool>>,
     /// Models the control sliding to a new place from this read onward.
@@ -278,6 +283,28 @@ impl DesktopDriver for Device {
                 },
                 ..Default::default()
             }];
+        }
+        if self.pages || self.rows {
+            let button = |name: &str, y| Target {
+                label: name.into(),
+                role: "AXButton".into(),
+                rect: Rect {
+                    x: 100.,
+                    y,
+                    w: 80.,
+                    h: 30.,
+                },
+                ..Default::default()
+            };
+            f.targets = if self.rows {
+                vec![button("Edit", 100.), button("Edit", 300.)]
+            } else {
+                f.spans.push(Span {
+                    text: format!("Entry {sent}"),
+                    ..Default::default()
+                });
+                vec![button("Next", 500.)]
+            };
         }
         if self.intrudes && sent > 0 {
             f.window.pid = 77;
@@ -2436,17 +2463,21 @@ async fn planner_cannot_open_twice_or_send_a_second_identical_input() {
         .unwrap_err();
     assert!(e.to_string().contains("twice"));
     assert_eq!(lab.launches(), 1);
-    let lab = Scenario::steps(
-        TestWindow {
-            stale: true,
-            transient: true,
-            ..Default::default()
-        },
-        repeat(|| click("Refresh Metrics")),
-    );
-    let e = lab.run(GOAL).await.unwrap_err();
-    assert!(e.to_string().contains("repeating"), "{e}");
-    assert_eq!(lab.clicks(), 1);
+    // With the screen as it was, the click goes out once. A "Working" line
+    // that appeared after it allows one more, and no others.
+    for (transient, clicks) in [(false, 1), (true, 2)] {
+        let lab = Scenario::steps(
+            TestWindow {
+                stale: true,
+                transient,
+                ..Default::default()
+            },
+            (0..5).map(|_| click("Refresh Metrics")).collect(),
+        );
+        let e = lab.run(GOAL).await.unwrap_err();
+        assert!(e.to_string().contains("repeating"), "{e}");
+        assert_eq!(lab.clicks(), clicks);
+    }
 }
 #[tokio::test]
 async fn planner_needs_real_evidence_before_reporting_success() {
@@ -3196,4 +3227,47 @@ async fn a_window_that_is_partial_on_every_read_can_still_be_used() {
     let v = lab.run(GOAL).await.unwrap();
     assert_eq!((lab.clicks(), &v["verified"]), (1, &json!(false)));
     assert_eq!(lab.screens().len(), 2);
+}
+
+#[tokio::test]
+async fn an_ordinary_step_can_be_repeated_once_the_screen_has_moved_on() {
+    let down = || AgentMove::Hotkey {
+        key: "down".into(),
+        reason: String::new(),
+    };
+    let lab = yolo(
+        Device {
+            pages: true,
+            ..Default::default()
+        },
+        vec![down(), down(), click("Next"), click("Next"), done()],
+    );
+    lab.run("Show me the entry four further on").await.unwrap();
+    assert_eq!(lab.clicks(), 4);
+}
+
+#[tokio::test]
+async fn the_same_name_on_another_row_is_another_control() {
+    let edit = |id: &str, row: &str| AgentMove::Click {
+        goal: format!("Click Edit on the {row} row"),
+        target: Some(id.into()),
+        double: false,
+        reason: String::new(),
+    };
+    // Nothing on screen changes, so only the row tells the two apart. The
+    // second row is still not pressed twice.
+    let lab = yolo(
+        Device {
+            rows: true,
+            ..Default::default()
+        },
+        vec![
+            edit("el_001", "first"),
+            edit("el_002", "second"),
+            edit("el_002", "second"),
+            done(),
+        ],
+    );
+    lab.run("Edit both rows in this window").await.unwrap();
+    assert_eq!(lab.clicks(), 2);
 }
