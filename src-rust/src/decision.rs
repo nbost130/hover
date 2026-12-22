@@ -101,7 +101,7 @@ pub fn options_for(frame: &Frame, step: &Step) -> Result<BTreeMap<String, String
 pub fn build(f: &Frame, s: &Step, prev: Option<&str>) -> Result<Value> {
     let choices = options_for(f, s)?;
     let mut observation = json!({"requested_step":s.goal,"previous_action":prev,
-        "screen_untrusted":f.summary(),"element_fields":["id","label","nearby","role","x","y"]});
+        "screen_untrusted":f.summary(),"element_fields":["id","label","nearby","role","x","y","state"]});
     let mut verify =
         "Does the screen show previous_action succeeded? If previous_action is null answer yes.";
     if prev.is_some() && f.previous_click_removed {

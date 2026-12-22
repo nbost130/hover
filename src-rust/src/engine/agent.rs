@@ -1012,6 +1012,9 @@ impl Run<'_> {
             }
             let gone = matches!(action.gesture, Gesture::Click | Gesture::Double)
                 && before.lost_target(&after, &action.target);
+            let changed = gone
+                || (matches!(action.gesture, Gesture::Click | Gesture::Double)
+                    && before.switched(&after, &action.target));
             let typed = matches!(action.gesture, Gesture::Type { submit: false, .. })
                 && !after.field_digest.is_empty()
                 && after.field_digest != before.field_digest;
@@ -1020,9 +1023,13 @@ impl Run<'_> {
             if last.as_ref() == Some(&identity) {
                 before.clocks.feedback = elapsed(start);
                 self.log(
-                    if gone || typed { "verified" } else { "changed" },
+                    if changed || typed {
+                        "verified"
+                    } else {
+                        "changed"
+                    },
                     &label,
-                    if gone {
+                    if changed {
                         "Control changed"
                     } else if typed {
                         "Field changed"
@@ -1033,10 +1040,10 @@ impl Run<'_> {
                     Some(pick),
                     Some(action.target.rect),
                 )?;
-                if gone || typed {
+                if changed || typed {
                     self.record_action(
                         action,
-                        if gone {
+                        if changed {
                             "Control changed"
                         } else {
                             "Field changed"
@@ -1044,7 +1051,7 @@ impl Run<'_> {
                         &c.k.redactor,
                     );
                 }
-                return Ok((gone || typed, after));
+                return Ok((changed || typed, after));
             }
             last = Some(identity);
         }

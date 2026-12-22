@@ -69,6 +69,9 @@ pub struct Target {
     pub role: String,
     pub label: String,
     pub context: String,
+    /// On, off or selected, for a switch, checkbox or radio button. Empty when
+    /// the control has none or the platform does not report it.
+    pub state: String,
     pub rect: Rect,
     pub editable: bool,
     pub protected: bool,
@@ -142,8 +145,13 @@ impl Frame {
             }
             for item in self.targets.drain(MAX_TARGETS..) {
                 self.restricted |= item.protected;
+                let mut text = format!("{} {}", item.label, item.context);
+                if !item.state.is_empty() {
+                    text.push(' ');
+                    text.push_str(&item.state);
+                }
                 self.spans.push(Span {
-                    text: format!("{} {}", item.label, item.context),
+                    text,
                     rect: item.rect,
                 });
             }
@@ -172,6 +180,23 @@ impl Frame {
             .any(|e| e.label == target.label && e.rect == target.rect)
             && count(after) < count(self)
     }
+    /// The same control at the same place now reads differently. Pass the frames
+    /// as they were read: two different values can mask to the same text.
+    pub fn switched(&self, after: &Self, target: &Target) -> bool {
+        if after.restricted || after.source.contains("(partial)") {
+            return false;
+        }
+        let Some(was) = self.find(&target.id).filter(|e| !e.state.is_empty()) else {
+            return false;
+        };
+        after.targets.iter().any(|now| {
+            now.role == was.role
+                && now.label == was.label
+                && now.rect == was.rect
+                && !now.state.is_empty()
+                && now.state != was.state
+        })
+    }
     pub fn find(&self, id: &str) -> Option<&Target> {
         self.targets.iter().find(|t| t.id == id)
     }
@@ -181,6 +206,8 @@ impl Frame {
             plain.push_str(&t.label);
             plain.push(' ');
             plain.push_str(&t.context);
+            plain.push(' ');
+            plain.push_str(&t.state);
             plain.push('\n')
         }
         for t in &self.spans {
@@ -237,6 +264,7 @@ impl Frame {
             feed_str(&mut h, &t.role);
             feed_str(&mut h, &t.label);
             feed_str(&mut h, &t.context);
+            feed_str(&mut h, &t.state);
             feed_rect(&mut h, &t.rect);
             h.update([t.editable as u8, t.protected as u8]);
         }
@@ -272,14 +300,21 @@ impl Frame {
                 if !ctx.is_empty() {
                     near_contexts.push(ctx.clone());
                 }
-                json!([
+                let mut element = json!([
                     e.id,
                     label,
                     ctx,
                     e.role,
                     e.rect.center().0.round() as i64,
                     e.rect.center().1.round() as i64
-                ])
+                ]);
+                if !e.state.is_empty() {
+                    element
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!(short(&e.state, 80)));
+                }
+                element
             })
             .collect();
         // Native trees often repeat the button title as a nearby static span.

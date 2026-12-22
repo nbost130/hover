@@ -3559,8 +3559,15 @@ impl Run<'_> {
                     bail!("Input sent once. No stable change verified.")
                 };
                 let gone = f.lost_target(&after, &action.target);
-                let mut verified = gone;
-                if last && !gone && matches!(plan, DesktopPlan::Steps(_)) {
+                let switched = matches!(action.gesture, Gesture::Click)
+                    && latest.switched(&after, &action.target);
+                // "Click it" is done once it flips. "Turn it on" also depends on
+                // which way it went, so the model still judges that.
+                let judged = last
+                    && matches!(plan, DesktopPlan::Steps(_))
+                    && !(switched && s.click_binding().is_some());
+                let mut verified = gone || (switched && !judged);
+                if judged && !gone {
                     let mut view = after.clone();
                     c.k.redactor.sanitize(&mut view, c.p.pixels);
                     ensure!(!view.restricted, "Private screen after action");
@@ -3601,7 +3608,7 @@ impl Run<'_> {
                 self.log(
                     if verified { "verified" } else { "changed" },
                     &title,
-                    if gone {
+                    if gone || switched {
                         "Control changed"
                     } else {
                         "Screen changed"
@@ -3613,7 +3620,7 @@ impl Run<'_> {
                 if verified {
                     self.record_action(
                         &action,
-                        if gone {
+                        if gone || switched {
                             "Control changed"
                         } else {
                             "Screen changed"
