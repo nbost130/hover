@@ -650,7 +650,18 @@ impl Voice {
         args: Value,
     ) -> Result<Value> {
         let permit = self.permit(id, call_id, name)?;
-        self.invoke(rt, id, permit, name, args).await
+        let result = self.invoke(rt, id, permit, name, args).await;
+        match result {
+            // Duplex runs tools from the page, which drops a rejected call's
+            // error. Return a known reason as a result: only its fixed sentence.
+            Err(error) if matches!(rt.preferences().voice, Speech::Duplex) => {
+                match access_error(name, &error) {
+                    Some((_, reason)) => Ok(json!({"error":reason})),
+                    None => Err(error),
+                }
+            }
+            result => result,
+        }
     }
     async fn invoke(
         &self,
@@ -1890,6 +1901,87 @@ mod tests {
             audio.try_recv().unwrap()["realtimeInput"]["audioStreamEnd"],
             true
         );
+    }
+    #[tokio::test]
+    async fn duplex_hears_a_fixed_reason_when_the_user_declines_a_card() {
+        use crate::{
+            guard::Interlock,
+            model::{Action, Frame, Mode, Permissions, WindowInfo},
+            platform::DesktopDriver,
+        };
+        struct NoDesktop;
+        impl DesktopDriver for NoDesktop {
+            fn supports(&self) -> crate::platform::Capabilities {
+                crate::platform::Capabilities::everything()
+            }
+            fn permissions(&self) -> Permissions {
+                Permissions {
+                    accessibility: true,
+                    monitor: true,
+                    ..Default::default()
+                }
+            }
+            fn permissions_page(&self, _: &str) -> Result<()> {
+                unreachable!()
+            }
+            fn observe(&self, _: bool) -> Result<Frame> {
+                bail!("No screen in this test")
+            }
+            fn monitor(&self, _: Arc<Interlock>) -> Result<()> {
+                Ok(())
+            }
+            fn dispatch(&self, _: &WindowInfo, _: &Action, _: &Interlock, _: u64) -> Result<()> {
+                bail!("Unexpected desktop input")
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let rt = Runtime::new(
+            temp.path().into(),
+            Arc::new(NoDesktop),
+            Keys::default(),
+            Prefs {
+                screen: true,
+                voice: Speech::Duplex,
+                embedding: false,
+                ..Prefs::default()
+            },
+            Arc::new(Network),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+        *rt.mode.lock().unwrap() = Mode::Drive;
+        let voice = Voice::default();
+        let mut opening = voice.reserve(&rt, Speech::Duplex, Uuid::new_v4()).unwrap();
+        voice.call.lock().unwrap().as_mut().unwrap().ready = true;
+        opening.connected = true;
+
+        let run = voice.tool(
+            &rt,
+            &opening.id,
+            "declined",
+            "run_desktop_task",
+            json!({"goal":"Open Terminal"}),
+        );
+        let decline = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(card) = rt.card() {
+                    break rt.respond(&card.nonce, false);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        let (answer, declined) = tokio::join!(run, decline);
+        declined.expect("Expected an approval card").unwrap();
+        // Which one arrives depends on whether the run ends first.
+        let reason = answer.unwrap()["error"].as_str().unwrap().to_owned();
+        assert!(
+            reason.starts_with("The user stopped or cancelled")
+                || reason.starts_with("The user chose Cancel"),
+            "{reason}"
+        );
+        // Anything without a fixed sentence is still rejected, not returned.
+        let unlisted = anyhow::anyhow!("private window title");
+        assert!(access_error("run_desktop_task", &unlisted).is_none());
     }
     #[test]
     fn voice_limits_are_explained_without_exposing_provider_errors() {
