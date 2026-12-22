@@ -162,6 +162,62 @@ fn check_hit(win: &WindowInfo, x: f64, y: f64) -> Result<()> {
     }
 }
 
+/// Types in batches of at most 16 UTF-16 units and checks the field again
+/// before every batch after the first, which the caller has just checked.
+fn type_checked(
+    text: &str,
+    focused: impl Fn() -> bool,
+    send: impl Fn(&[u16]) -> Result<()>,
+) -> Result<()> {
+    let mut batch = Vec::with_capacity(16);
+    let mut first = true;
+    let mut send_checked = |batch: &[u16]| {
+        ensure!(
+            std::mem::take(&mut first) || focused(),
+            "Typing destination is not a verified text field"
+        );
+        send(batch)
+    };
+    for ch in text.chars() {
+        if batch.len() + ch.len_utf16() > 16 {
+            send_checked(&batch)?;
+            batch.clear();
+        }
+        batch.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+    }
+    if !batch.is_empty() {
+        send_checked(&batch)?;
+    }
+    Ok(())
+}
+#[test]
+fn typing_stops_at_the_next_batch_when_the_field_loses_focus() {
+    let sent = std::cell::RefCell::new(Vec::new());
+    let send = |batch: &[u16]| {
+        sent.borrow_mut().push(batch.to_vec());
+        Ok(())
+    };
+    let text = "a".repeat(200);
+    // Focus is lost while the first batch is typed.
+    assert!(type_checked(&text, || false, send).is_err());
+    assert_eq!(sent.borrow().concat().len(), 16);
+
+    // Focus is lost after three batches.
+    sent.borrow_mut().clear();
+    assert!(type_checked(&text, || sent.borrow().len() < 3, send).is_err());
+    assert_eq!(sent.borrow().concat().len(), 48);
+
+    // Every batch arrives whole, and a surrogate pair is never split.
+    sent.borrow_mut().clear();
+    let text = format!("{}\u{1f600}{}", "a".repeat(15), "b".repeat(40));
+    type_checked(&text, || true, send).unwrap();
+    assert_eq!(
+        sent.borrow().iter().map(Vec::len).collect::<Vec<_>>(),
+        [15, 16, 16, 10]
+    );
+    assert_eq!(String::from_utf16(&sent.borrow().concat()).unwrap(), text);
+}
+
 #[derive(Default)]
 pub struct Native;
 impl Native {
@@ -1198,22 +1254,7 @@ impl DesktopDriver for Native {
                     same_destination(win, &current, &page, &page_address(win)),
                     "Typing destination changed"
                 );
-                let mut batch = Vec::with_capacity(16);
-                let mut sent_chars = 0usize;
-                for ch in text.chars() {
-                    if batch.len() + ch.len_utf16() > 16 {
-                        key(0, false, &batch)?;
-                        batch.clear();
-                        sent_chars += 16;
-                        if sent_chars.is_multiple_of(64) {
-                            ensure!(focused(), "Typing destination is not a verified text field");
-                        }
-                    }
-                    batch.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
-                }
-                if !batch.is_empty() {
-                    key(0, false, &batch)?;
-                }
+                type_checked(text, focused, |batch| key(0, false, batch))?;
                 if *submit {
                     thread::sleep(Duration::from_millis(18));
                     let current = top()?;
