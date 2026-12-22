@@ -3830,6 +3830,13 @@ impl Run<'_> {
                     );
                 }
                 engine.device.require_control()?;
+                // An earlier request may have sent it. A step that gets its own
+                // card says so there, so one action has one card.
+                let key = guard::commits(&action).then(|| agent::action_key(&before, &action));
+                let repeat = key.as_ref().is_some_and(|key| self.already_sent(key));
+                if let (true, Verdict::Confirm(reason)) = (repeat, &mut verdict) {
+                    *reason = format!("{} {reason}", agent::SENT_BEFORE);
+                }
                 if let Verdict::Confirm(reason) = &verdict {
                     let card = Review {
                         nonce: Uuid::new_v4().to_string(),
@@ -3859,8 +3866,7 @@ impl Run<'_> {
                         *t += opened.elapsed();
                     }
                 }
-                let key = guard::commits(&action).then(|| agent::action_key(&before, &action));
-                if key.as_ref().is_some_and(|key| self.already_sent(key)) {
+                if repeat && !matches!(verdict, Verdict::Confirm(_)) {
                     self.ask_first(c, &f, &action, agent::SENT_BEFORE).await?;
                 }
                 // Either card showed the text that is about to be sent.

@@ -1228,10 +1228,6 @@ impl Run<'_> {
                     .await?;
                     apps.insert(here.0);
                 }
-                // An earlier request in this conversation may have sent it.
-                if commits && self.already_sent(&key) {
-                    self.ask_first(c, &f, &action, SENT_BEFORE).await?;
-                }
             }
             let result = match self
                 .execute_agent_action(
@@ -1614,12 +1610,22 @@ impl Run<'_> {
         let engine = self.engine;
         self.known(f);
         let start = Instant::now();
-        let verdict = guard::judge_with(f, s, pick, self.mode, self.origin, false, c.p.client_yolo);
+        let mut verdict =
+            guard::judge_with(f, s, pick, self.mode, self.origin, false, c.p.client_yolo);
+        f.clocks.safety = elapsed(start);
+        // An earlier request in this conversation may have sent it. A step
+        // that gets its own card says so there, so one action has one card.
+        if remember.is_some_and(|key| self.already_sent(key)) {
+            match &mut verdict {
+                Verdict::Confirm(reason) => *reason = format!("{SENT_BEFORE} {reason}"),
+                Verdict::Allow => self.ask_first(c, f, action, SENT_BEFORE).await?,
+                _ => {}
+            }
+        }
         // Either card showed the text that is about to be sent.
         let carded = std::mem::take(&mut self.asked) || matches!(verdict, Verdict::Confirm(_));
         let rect = action.target.rect;
         let title = c.k.redactor.display(&action.label());
-        f.clocks.safety = elapsed(start);
         match &verdict {
             Verdict::Block(why) => bail!("{why}"),
             Verdict::Preview => {
