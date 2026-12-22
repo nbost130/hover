@@ -37,7 +37,7 @@ extern "C" {
     fn rd_close_window(pid: i32, wid: u32) -> bool;
     fn rd_hit(pid: i32, wid: u32, x: f64, y: f64) -> i32;
     fn rd_post_info(pid: i32) -> *mut c_char;
-    fn rd_window_private(pid: i32, x: f64, y: f64, w: f64, h: f64) -> bool;
+    fn rd_window_private(pid: i32, wid: u32, x: f64, y: f64, w: f64, h: f64) -> bool;
     fn rd_ax(pid: i32, x: f64, y: f64, w: f64, h: f64, expected: *const c_char) -> *mut c_char;
     fn rd_capture(
         wid: u32,
@@ -199,6 +199,7 @@ impl Native {
                 && unsafe {
                     rd_window_private(
                         win.pid as i32,
+                        win.id as u32,
                         win.bounds.x,
                         win.bounds.y,
                         win.bounds.w,
