@@ -212,6 +212,7 @@ impl Redactor {
         for t in &mut f.targets {
             self.display_in_place(&mut t.label);
             self.display_in_place(&mut t.context);
+            self.display_in_place(&mut t.state);
             self.display_in_place(&mut t.role);
         }
         for span in &mut f.spans {
@@ -287,7 +288,9 @@ pub fn injection_region(f: &Frame) -> Option<Rect> {
         .or_else(|| {
             f.targets
                 .iter()
-                .find(|s| injected(&format!("{} {}", s.label, s.context)))
+                // State goes last so it cannot split a phrase that runs from
+                // the label into the context.
+                .find(|s| injected(&format!("{} {} {}", s.label, s.context, s.state)))
                 .map(|s| s.rect)
         })
         .or_else(|| injected(&f.all_text()).then_some(f.window.bounds))

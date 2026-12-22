@@ -1220,7 +1220,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
         }
         if (!win)
             return NULL;
-        static NSSet *controls, *fields, *skipChildren, *containerRoles;
+        static NSSet *controls, *fields, *skipChildren, *containerRoles, *stateful;
         static dispatch_once_t setsOnce;
         dispatch_once(&setsOnce, ^{
             controls = [NSSet setWithArray:@[
@@ -1229,6 +1229,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                 @"AXCell", @"AXRow", @"AXComboBox", @"AXTextField", @"AXTextArea", @"AXSearchField"
             ]];
             fields = [NSSet setWithArray:@[ @"AXComboBox", @"AXTextField", @"AXTextArea", @"AXSearchField" ]];
+            stateful = [NSSet setWithArray:@[ @"AXCheckBox", @"AXSwitch", @"AXRadioButton" ]];
             skipChildren = [NSSet setWithArray:@[
                 @"AXMenuBar", @"AXMenu", @"AXScrollBar", @"AXSplitter", @"AXGrowArea",
                 @"AXRuler", @"AXMatte", @"AXStaticText", @"AXImage"
@@ -1322,6 +1323,17 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                 if ([role isEqual:@"AXStaticText"] && label.length && pageText.count < 450)
                     [pageText addObject:label];
             }
+            // Without its state a switch looks the same before and after a click.
+            NSString *state = @"";
+            if ([stateful containsObject:role]) {
+                if ([v[4] isKindOfClass:NSNumber.class]) {
+                    int set = [v[4] intValue];
+                    BOOL radio = [role isEqual:@"AXRadioButton"];
+                    state = set == 1 ? (radio ? @"selected" : @"on")
+                                     : (set == 0 ? (radio ? @"not selected" : @"off") : @"mixed");
+                } else if (![valText isEqual:label])
+                    state = valText;
+            }
             if ([controls containsObject:role] && visible &&
                 !([v[7] isKindOfClass:NSNumber.class] && ![v[7] boolValue]) && (label.length || editable) &&
                 targets.count < 240) {
@@ -1329,7 +1341,8 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                     @"role" : role,
                     @"label" : label.length ? label : @"Text field",
                     @"rect" : box(r),
-                    @"editable" : @(editable)
+                    @"editable" : @(editable),
+                    @"state" : state
                 }];
             } else if (label.length && spans.count < 800) {
                 [spans addObject:@{@"text" : label, @"rect" : box(r)}];

@@ -40,6 +40,8 @@ struct TestWindow {
     ticking: bool,
     /// A line that appears after input and then stays.
     result: bool,
+    /// The control is a switch that stays put and reads "on" after input.
+    toggle: bool,
     reads: AtomicUsize,
 }
 impl DesktopDriver for TestWindow {
@@ -140,6 +142,7 @@ impl DesktopDriver for TestWindow {
             "Refresh Metrics"
         };
         if self.stale
+            || self.toggle
             || !sent
             || read < self.pending_reads
             || (second && (!self.loading_frame || read > 0))
@@ -153,6 +156,12 @@ impl DesktopDriver for TestWindow {
             f.targets.push(Target {
                 label: label.into(),
                 role: self.role.unwrap_or("button").into(),
+                state: match (self.toggle, sent) {
+                    (false, _) => "",
+                    (true, false) => "off",
+                    (true, true) => "on",
+                }
+                .into(),
                 rect: Rect {
                     x: if self.moved.load(SeqCst) { 96. } else { 18. },
                     y: 25.,
@@ -382,6 +391,30 @@ async fn stopping_during_classification_prevents_a_late_desktop_task() {
         assert_eq!(result.unwrap_err().to_string(), "Stopped");
         assert_eq!(lab.rt.lock.state(), "idle");
         assert_eq!(lab.count(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_flipped_switch_confirms_a_click_but_turn_on_is_still_judged() {
+    for (goal, votes) in [("Click Refresh Metrics", 1), ("Turn on Refresh Metrics", 2)] {
+        let lab = Lab::new(
+            TestWindow {
+                toggle: true,
+                role: Some("AXCheckBox"),
+                ..Default::default()
+            },
+            0,
+            false,
+        );
+        lab.rt.select_mode(Mode::Yolo, false).unwrap();
+        let result = lab
+            .rt
+            .run("req".into(), goal.into(), Origin::Local)
+            .await
+            .unwrap();
+        assert_eq!(result["verified"], true, "{goal}");
+        assert_eq!(lab.count(), 1, "{goal}");
+        assert_eq!(lab.b.calls.load(SeqCst), votes, "{goal}");
     }
 }
 
