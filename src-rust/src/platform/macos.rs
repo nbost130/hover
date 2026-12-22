@@ -147,6 +147,25 @@ fn same_destination(win: &WindowInfo, current: &WindowInfo, page: &str, now: &st
         && page == now
         && (current.title.is_empty() || current.title == win.title)
 }
+/// Reading the address is slow, so it comes first: the focus and window checks
+/// are then the last thing before the text is sent.
+fn verify_destination(
+    win: &WindowInfo,
+    page: &str,
+    read_page: impl FnOnce() -> String,
+    focused: impl Fn() -> bool,
+    top: impl FnOnce() -> Result<WindowInfo>,
+) -> Result<()> {
+    // Wait for the click to land before reading where it led.
+    ensure!(focused(), "Typing destination is not a verified text field");
+    let now = read_page();
+    ensure!(focused(), "Typing destination is not a verified text field");
+    ensure!(
+        same_destination(win, &top()?, page, &now),
+        "Typing destination changed"
+    );
+    Ok(())
+}
 fn check_hit(win: &WindowInfo, x: f64, y: f64) -> Result<()> {
     match unsafe { rd_hit(win.pid as i32, win.id as u32, x, y) } {
         0 => Ok(()),
@@ -399,6 +418,28 @@ fn rescan_only_after_title_change_in_the_same_window() {
     ));
     end.bounds.x += 1.;
     assert!(!title_change_only(&before, &end));
+}
+
+#[test]
+fn focus_or_window_moving_while_the_address_is_read_stops_typing() {
+    let win = WindowInfo {
+        id: 3,
+        pid: 1,
+        ..Default::default()
+    };
+    let moved = std::cell::Cell::new(false);
+    let slow = || {
+        moved.set(true);
+        String::new()
+    };
+    assert!(verify_destination(&win, "", slow, || !moved.get(), || Ok(win.clone())).is_err());
+    moved.set(false);
+    let now_front = || {
+        let id = if moved.get() { 4 } else { 3 };
+        Ok(WindowInfo { id, ..win.clone() })
+    };
+    assert!(verify_destination(&win, "", slow, || true, now_front).is_err());
+    assert!(verify_destination(&win, "", String::new, || true, || Ok(win.clone())).is_ok());
 }
 
 #[test]
@@ -1192,12 +1233,7 @@ impl DesktopDriver for Native {
                     }
                     false
                 };
-                ensure!(focused(), "Typing destination is not a verified text field");
-                let current = top()?;
-                ensure!(
-                    same_destination(win, &current, &page, &page_address(win)),
-                    "Typing destination changed"
-                );
+                verify_destination(win, &page, || page_address(win), focused, top)?;
                 let mut batch = Vec::with_capacity(16);
                 let mut sent_chars = 0usize;
                 for ch in text.chars() {
