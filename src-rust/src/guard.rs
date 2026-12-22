@@ -215,7 +215,7 @@ impl Redactor {
             self.display_in_place(&mut t.state);
             self.display_in_place(&mut t.role);
         }
-        for span in &mut f.spans {
+        for span in f.spans.iter_mut().chain(&mut f.unlisted_states) {
             self.display_in_place(&mut span.text);
         }
     }
@@ -291,6 +291,12 @@ pub fn injection_region(f: &Frame) -> Option<Rect> {
                 // State goes last so it cannot split a phrase that runs from
                 // the label into the context.
                 .find(|s| injected(&format!("{} {} {}", s.label, s.context, s.state)))
+                .map(|s| s.rect)
+        })
+        .or_else(|| {
+            f.unlisted_states
+                .iter()
+                .find(|s| injected(&s.text))
                 .map(|s| s.rect)
         })
         .or_else(|| injected(&f.all_text()).then_some(f.window.bounds))

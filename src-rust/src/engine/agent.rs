@@ -313,6 +313,7 @@ impl Run<'_> {
                     window: f.window.clone(),
                     targets: f.targets.clone(),
                     spans: f.spans.clone(),
+                    unlisted_states: f.unlisted_states.clone(),
                     document: f.document,
                     x_page: f.x_page.clone(),
                     field_values: f.field_values.clone(),

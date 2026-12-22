@@ -107,6 +107,10 @@ pub struct Frame {
     pub window: WindowInfo,
     pub targets: Vec<Target>,
     pub spans: Vec<Span>,
+    /// State text of controls that aren't offered as targets. Scanned locally,
+    /// never sent.
+    #[serde(skip)]
+    pub unlisted_states: Vec<Span>,
     pub jpeg: String,
     pub source: String,
     pub clocks: Clocks,
@@ -145,10 +149,14 @@ impl Frame {
             }
             for item in self.targets.drain(MAX_TARGETS..) {
                 self.restricted |= item.protected;
-                let mut text = format!("{} {}", item.label, item.context);
+                let text = format!("{} {}", item.label, item.context);
+                // Kept apart so it cannot split text that runs on into the
+                // next control.
                 if !item.state.is_empty() {
-                    text.push(' ');
-                    text.push_str(&item.state);
+                    self.unlisted_states.push(Span {
+                        text: format!("{text} {}", item.state),
+                        rect: item.rect,
+                    });
                 }
                 self.spans.push(Span {
                     text,
@@ -206,13 +214,20 @@ impl Frame {
             plain.push_str(&t.label);
             plain.push(' ');
             plain.push_str(&t.context);
-            plain.push(' ');
-            plain.push_str(&t.state);
             plain.push('\n')
         }
         for t in &self.spans {
             plain.push_str(&t.text);
             plain.push('\n')
+        }
+        // States go last. One placed between two entries would break up text
+        // that the scans match across them.
+        let states = self.targets.iter().map(|t| &t.state);
+        for state in states.chain(self.unlisted_states.iter().map(|s| &s.text)) {
+            if !state.is_empty() {
+                plain.push_str(state);
+                plain.push('\n')
+            }
         }
         plain
     }
@@ -280,6 +295,11 @@ impl Frame {
                 }
                 feed_str(&mut h, &s.text);
             }
+            feed_rect(&mut h, &s.rect);
+        }
+        h.update((self.unlisted_states.len() as u64).to_le_bytes());
+        for s in &self.unlisted_states {
+            feed_str(&mut h, &s.text);
             feed_rect(&mut h, &s.rect);
         }
         h.update([self.restricted as u8, self.x_page.draft as u8]);
