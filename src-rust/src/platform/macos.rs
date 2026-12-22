@@ -139,13 +139,28 @@ fn page_address(win: &WindowInfo) -> String {
             .unwrap_or_default();
     address
 }
+/// A title without its unread count and running timer: "(3) Inbox" and
+/// "Inbox" are one title. Different words and other numbers are not.
+fn steady_title(title: &str) -> String {
+    static CHANGING: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^\(\d+\+?\)",
+            r"|\b\d+\+? (?:unread(?: (?:items?|messages?|notifications?))?",
+            r"|new (?:items?|messages?|notifications?))\b",
+            r"|\b\d+(?::[0-5]\d){1,2}\b",
+        ))
+        .unwrap()
+    });
+    let steady = CHANGING.replace_all(title, "");
+    steady.split_whitespace().collect::<Vec<_>>().join(" ")
+}
 /// The approved window still shows the approved page after the field was clicked.
 fn same_destination(win: &WindowInfo, current: &WindowInfo, page: &str, now: &str) -> bool {
     current.id == win.id
         && current.pid == win.pid
         && current.bounds == win.bounds
         && page == now
-        && (current.title.is_empty() || current.title == win.title)
+        && (current.title.is_empty() || steady_title(&current.title) == steady_title(&win.title))
 }
 fn check_hit(win: &WindowInfo, x: f64, y: f64) -> Result<()> {
     match unsafe { rd_hit(win.pid as i32, win.id as u32, x, y) } {
@@ -437,6 +452,38 @@ fn typing_stops_when_the_window_or_page_is_not_the_approved_one() {
         },
     ] {
         assert!(!same_destination(&before, &other, page, page));
+    }
+}
+
+#[test]
+fn typing_survives_only_a_changing_unread_count_or_timer_in_the_title() {
+    let window = |title: &str| WindowInfo {
+        id: 3,
+        pid: 1,
+        title: title.into(),
+        ..Default::default()
+    };
+    let same = |before, after| same_destination(&window(before), &window(after), "", "");
+    for (before, after) in [
+        ("(3) Inbox", "(4) Inbox"),
+        ("Inbox", "(99+) Inbox"),
+        ("Mail - 3 unread", "Mail - 4 unread"),
+        ("Chat - 2 new messages", "Chat - 3 new messages"),
+        ("0:59 - Standup", "1:00 - Standup"),
+        ("Timer 1:02:03", "Timer 1:02:04"),
+    ] {
+        assert!(same(before, after), "{before} -> {after}");
+    }
+    for (before, after) in [
+        ("(3) Inbox", "(3) Drafts"),
+        ("Chat with Ana", "Chat with Ben"),
+        ("Invoice 12", "Invoice 13"),
+        ("Report (1)", "Report (2)"),
+        ("Top 10 new ideas", "Top 12 new ideas"),
+        ("Working for 5s", "Working for 9s"),
+        ("Chat", "Chat - 1 new message"),
+    ] {
+        assert!(!same(before, after), "{before} -> {after}");
     }
 }
 
