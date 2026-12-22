@@ -2645,3 +2645,18 @@ async fn textedit_never_retries_or_accepts_an_unrelated_edit() {
         assert!(lab.d.typed.load(SeqCst));
     }
 }
+
+#[tokio::test]
+async fn a_flipped_switch_verifies_an_agent_click() {
+    let lab = Scenario::steps(
+        TestWindow {
+            toggle: true,
+            role: Some("AXCheckBox"),
+            ..Default::default()
+        },
+        vec![click("Refresh Metrics"), done()],
+    );
+    let result = lab.run(GOAL).await.unwrap();
+    assert_eq!(result["verified"], true);
+    assert_eq!(lab.clicks(), 1);
+}
