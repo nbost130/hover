@@ -3755,6 +3755,7 @@ impl Run<'_> {
                     spans: f.spans.clone(),
                     x_page: f.x_page.clone(),
                     field_digest: f.field_digest.clone(),
+                    address: f.address.clone(),
                     source: f.source.clone(),
                     restricted: f.restricted,
                     ..Default::default()
@@ -3951,10 +3952,11 @@ impl Run<'_> {
                             .await?;
                         self.known(&mut latest);
                         // What was approved includes the text that is about to be sent.
-                        let same = original == latest.identity()
-                            || (!matches!(action.target.role.as_str(), "grid" | "ocr")
-                                && guard::still_there(&before, &latest, &action)
-                                && (!carded || before.field_digest == latest.field_digest));
+                        let same = guard::same_page(&before, &latest)
+                            && (original == latest.identity()
+                                || (!matches!(action.target.role.as_str(), "grid" | "ocr")
+                                    && guard::still_there(&before, &latest, &action)
+                                    && (!carded || guard::as_carded(&before, &latest, &action))));
                         ensure!(
                             same && guard::injection_region(&latest).is_none()
                                 && (carded || !guard::vouched(&latest)),

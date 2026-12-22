@@ -149,15 +149,11 @@ fn references_current_view(goal: &str) -> bool {
     VIEW.is_match(goal) || OPEN_VISIBLE_ITEMS.is_match(&navigation::without_prefix(goal))
 }
 fn launch_allowed_by_goal(goal: &str, nav: &Navigation) -> bool {
-    let lower = goal.to_lowercase();
     let target = nav.target().to_lowercase();
     match nav.destination {
-        navigation::Destination::App(_) => lower
-            .split(|c: char| !c.is_alphanumeric())
-            .collect::<Vec<_>>()
-            .windows(target.split_whitespace().count().max(1))
-            .any(|w| w.join(" ") == target),
-        navigation::Destination::Url(_) => lower
+        navigation::Destination::App(_) => names_app(goal, &target),
+        navigation::Destination::Url(_) => goal
+            .to_lowercase()
             .split_whitespace()
             .any(|s| s.trim_end_matches(['.', ',']) == target),
     }
@@ -266,8 +262,21 @@ fn presses_return(action: &Action) -> bool {
     matches!(action.gesture, Gesture::Enter)
         || matches!(&action.gesture, Gesture::Shortcut { key } if key == "enter")
 }
-/// Whether the request names this app, as whole words.
+/// Whether the request names this app, as whole words. An app the user says to
+/// stay out of, or one inside a quoted message, is not named.
 fn names_app(goal: &str, app: &str) -> bool {
+    static QUOTED: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"[“"]([^”"]*)[”"]"#).unwrap());
+    static CLAUSE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)[.,;:!?](?:\s|$)|\n|\b(?:but|then)\b|\bdon['’]?t\s+forget\b")
+            .unwrap()
+    });
+    static NOT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\b(?:don['’]?t|not|never|without|avoid|except|instead\s+of|rather\s+than)\b",
+        )
+        .unwrap()
+    });
     let words = |s: &str| {
         s.to_lowercase()
             .split(|c: char| !c.is_alphanumeric())
@@ -275,8 +284,20 @@ fn names_app(goal: &str, app: &str) -> bool {
             .map(str::to_owned)
             .collect::<Vec<_>>()
     };
-    let (goal, app) = (words(goal), words(app));
-    !app.is_empty() && goal.windows(app.len()).any(|w| w == app)
+    let app = words(app);
+    let goal = QUOTED.replace_all(goal, |q: &regex::Captures| {
+        // Quote marks can also simply hold the app's name.
+        if words(&q[1]).len() > app.len() {
+            String::new()
+        } else {
+            q[1].to_owned()
+        }
+    });
+    !app.is_empty()
+        && CLAUSE.split(&goal).any(|clause| {
+            let wanted = NOT.find(clause).map_or(clause, |m| &clause[..m.start()]);
+            words(wanted).windows(app.len()).any(|w| w == app)
+        })
 }
 /// Where a long task had got to, so the next call carries on from there.
 pub(super) struct Progress {
@@ -1063,7 +1084,7 @@ impl Run<'_> {
                     expected = Some((pid, 0));
                     // Opening an app nobody named or approved is not a yes to
                     // reading it. Without a launch card, `ask_app` asks next.
-                    if explicit || !self.mode.bypasses_review(self.origin) {
+                    if explicit || receipt.approved {
                         apps.insert(pid);
                     }
                     last_verified = receipt.value["verified"] == true;
@@ -1824,11 +1845,13 @@ impl Run<'_> {
                                     && a.rect == action.target.rect
                             })
                 } else if visual {
-                    latest.identity() == f.identity() && f.matches_visual(&latest)
+                    guard::same_page(f, &latest)
+                        && latest.identity() == f.identity()
+                        && f.matches_visual(&latest)
                 } else {
                     // What was approved includes the text that is about to be sent.
                     guard::still_there(f, &latest, action)
-                        && (!carded || f.field_digest == latest.field_digest)
+                        && (!carded || guard::as_carded(f, &latest, action))
                 };
                 // This action was chosen before any new suspicious text appeared, so
                 // discard it. Asking here would approve the text and the old action.
@@ -2148,5 +2171,27 @@ mod tests {
         assert!(!names_app("Reply to this email", "Mail"));
         assert!(!names_app("Find the notebook", "Notes"));
         assert!(!names_app("Anything", ""));
+        // Being told to stay out of an app is not a yes to it.
+        for goal in [
+            "Don't use Mail, reply in Slack",
+            "Reply in Slack, not Mail",
+            "Reply in Slack without opening Mail",
+            "Use Slack instead of Mail",
+            "Tell Dana “I never check Mail on Sundays” in Slack",
+        ] {
+            assert!(!names_app(goal, "Mail"), "{goal}");
+            assert!(
+                names_app(goal, "Slack") || goal.starts_with("Tell"),
+                "{goal}"
+            );
+        }
+        for goal in [
+            "Don't use Slack, reply in Mail",
+            "Don’t forget to reply in Mail",
+            "Open “Mail” and reply",
+        ] {
+            assert!(names_app(goal, "Mail"), "{goal}");
+        }
+        assert!(names_app("Join the call in zoom.us", "zoom.us"));
     }
 }

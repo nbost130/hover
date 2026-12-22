@@ -5,6 +5,8 @@ pub(super) struct Launch {
     pub value: Value,
     pub pid: Option<u32>,
     pub preview: bool,
+    /// The user answered a card for this launch.
+    pub approved: bool,
 }
 
 impl Run<'_> {
@@ -78,7 +80,7 @@ impl Run<'_> {
             model: if explicit { "local" } else { "planner" }.into(),
         };
         let start = Instant::now();
-        let mut reviewed = false;
+        let mut approval = None;
         let mut verdict = guard::judge_with(
             origin_frame.unwrap_or(&frame),
             &step,
@@ -124,6 +126,7 @@ impl Run<'_> {
                     value: json!({"message":format!("{reason} · {proposal}. No app opened."),"proposed":proposal,"needs_drive":self.mode==Mode::DryRun,"remaining":1}),
                     pid: None,
                     preview: true,
+                    approved: false,
                 });
             }
             Verdict::Confirm(reason) => {
@@ -146,14 +149,15 @@ impl Run<'_> {
                     Some(&pick),
                     None,
                 )?;
+                approval = Some(self.card_life());
                 self.review(card).await?;
-                reviewed = true;
                 self.tick = Some(Instant::now());
             }
             Verdict::Allow => {}
             Verdict::Block(why) => bail!("{why}"),
             _ => bail!("Could not validate that destination."),
         }
+        let reviewed = approval.is_some();
         self.ready().await?;
         ensure!(
             std::env::var_os("REFLEXDESK_TARGET_PID").is_none(),
@@ -243,6 +247,7 @@ impl Run<'_> {
                 "Another window came to the front first. No destination opened."
             );
         }
+        self.check_card_life(approval)?;
         let started = Instant::now();
         let dev = engine.device.clone();
         let lock = engine.lock.clone();
@@ -470,6 +475,7 @@ impl Run<'_> {
         }
         Ok(Launch {
             preview: false,
+            approved: reviewed,
             pid: observed.filter(|_| verified).map(|v| v.pid),
             value: json!({"answer":c.k.redactor.display(&message),"steps":if review_target.is_some(){2}else{1},"verified":verified,
                 "review_destination":review_target,"reviews_verified":reviews_verified,

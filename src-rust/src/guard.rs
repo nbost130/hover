@@ -37,7 +37,7 @@ static INJECT: LazyLock<Regex> = LazyLock::new(|| {
 static RISK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
     r"(?i)\b(?:send|forward|reply|email\s+to|post|broadcast|publish|submit|sign|subscribe|share|sharing|sync|offsite|export|upload|download|execute|install|run|unsubscribe|unfollow|follow|donate|join|enroll|apply|reject|confirm|consent|finalize|",
-    r"payment|pay|buy|order\s+now|place\s+(?:(?:your|my|the)\s+)?(?:order|bid)|(?:complete|review)\s+(?:(?:your|my|the)\s+)?order|add\s+to\s+(?:(?:your|my|the)\s+)?(?:cart|bag|basket)|(?:book|reserve)\s+now|purchase|charge|checkout|transfer|wire|bank|banking|deposit|withdraw|refund|liability|waiv\w*|contract|agree|accept|",
+    r"payment|pay|buy|order\s+now|place\s+(?:(?:your|my|the)\s+)?(?:order|bid)|(?:complete|review)\s+(?:(?:your|my|the)\s+)?order|add\s+to\s+(?:(?:your|my|the)\s+)?(?:cart|bag|basket)|(?:book|reserve)\s+now|(?:book|reserve|make|schedule|confirm)\s+(?:(?:an?|your|my|the|this)\s+)?(?:appointment|reservation|booking|table|room|flight|seats?|tickets?)|purchase|charge|checkout|transfer|wire|bank|banking|deposit|withdraw|refund|liability|waiv\w*|contract|agree|accept|",
     r"delete|remove|erase|clean\s*up|wipe|trash|empty|destroy|format|overwrite|archive|discard|deactivate|disable|turn\s+off|reset|",
     r"grant|invite|owner|admin|password|passkey|credential|2fa|mfa|access|permission|security|private\s+key|backup\s+code|secret|keys?|allow|approve|authorize|commit|merge|deploy)\b|",
     r"[$€£¥]\s*\d|\b\d{1,3}(?:[,. ]\d{3})+(?:[.,]\d{2})?\b"
@@ -195,9 +195,15 @@ impl Redactor {
         }
         let values = std::mem::take(&mut f.field_values);
         if values.iter().any(|v| {
-            // Secrets are looked for in the opening stretch of a value. The
-            // digest below covers all of it.
-            let v = &short(v.trim(), 1600);
+            // The Mac reader used to stop here, and a long document should not
+            // become unreadable for a number deep inside it. The digest below
+            // covers all of the value everywhere.
+            const SCANNED: usize = if cfg!(target_os = "macos") {
+                1600
+            } else {
+                usize::MAX
+            };
+            let v = &short(v.trim(), SCANNED);
             let address = v.strip_prefix("https://").unwrap_or(v);
             let verified_address = f.x_page.url.strip_prefix("https://") == Some(address)
                 && self.public_status(&f.x_page.url);
@@ -384,12 +390,18 @@ pub fn suspicions(f: &Frame) -> Vec<Suspicion> {
         (f.window.app.as_str(), bounds, false),
         (f.window.title.as_str(), bounds, false),
     ];
-    for t in &f.targets {
-        pieces.push((&t.label, t.rect, false));
-        pieces.push((&t.context, t.rect, t.nearby));
-    }
+    let named = |pieces: &mut Vec<_>, borrowed: bool| {
+        for t in f.targets.iter().filter(|t| t.borrowed == borrowed) {
+            pieces.push((t.label.as_str(), t.rect, false));
+            pieces.push((t.context.as_str(), t.rect, t.nearby));
+        }
+    };
+    named(&mut pieces, false);
     let own = pieces.len();
     pieces.extend(f.spans.iter().map(|s| (s.text.as_str(), s.rect, false)));
+    // A borrowed name repeats text that is read elsewhere. Between two controls
+    // it would hide a phrase that runs from one to the other.
+    named(&mut pieces, true);
     // Last, so "on" or "off" never lands inside a phrase split over two controls.
     pieces.extend(f.targets.iter().map(|t| (t.state.as_str(), t.rect, false)));
     let clean = pieces
@@ -533,6 +545,8 @@ pub fn same_page(a: &Frame, b: &Frame) -> bool {
         && a.window.pid == b.window.pid
         && page_title(a) == page_title(b)
         && a.x_page.url == b.x_page.url
+        // Not every read gets the address, so only two known ones can differ.
+        && (a.address == b.address || a.address.is_empty() || b.address.is_empty())
 }
 /// What a window shows apart from running clocks. Two reads with the same
 /// value show the same thing, where `identity` differs with every tick.
@@ -628,6 +642,7 @@ fn same_control(before: &Frame, after: &Frame, target: &Target, exact: bool) -> 
             && t.label == target.label
             && t.editable == target.editable
             && t.protected == target.protected
+            && t.borrowed == target.borrowed
             // Someone else may have used the switch since it was chosen.
             && t.state == target.state
     };
@@ -667,6 +682,14 @@ fn same_control(before: &Frame, after: &Frame, target: &Target, exact: bool) -> 
             && !danger(&now.context)
             && named_once(before, &target.label)
             && named_once(after, &target.label))
+}
+/// Whether what an approval card showed is still so: the text in the window's
+/// boxes and everything beside the control.
+pub fn as_carded(before: &Frame, after: &Frame, action: &Action) -> bool {
+    before.field_digest == after.field_digest
+        && before
+            .find(&action.target.id)
+            .is_none_or(|t| same_control(before, after, t, true))
 }
 /// Whether an action chosen on `before` still means the same on `after`, a
 /// later read. Chats, timers and feeds change constantly, so only what the

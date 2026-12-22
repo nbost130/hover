@@ -215,16 +215,22 @@ impl Frame {
     }
     pub fn all_text(&self) -> String {
         let mut plain = format!("{}\n{}\n", self.window.app, self.window.title);
-        for t in &self.targets {
-            plain.push_str(&t.label);
-            plain.push(' ');
-            plain.push_str(&t.context);
-            plain.push('\n')
-        }
+        let named = |plain: &mut String, borrowed: bool| {
+            for t in self.targets.iter().filter(|t| t.borrowed == borrowed) {
+                plain.push_str(&t.label);
+                plain.push(' ');
+                plain.push_str(&t.context);
+                plain.push('\n')
+            }
+        };
+        named(&mut plain, false);
         for t in &self.spans {
             plain.push_str(&t.text);
             plain.push('\n')
         }
+        // A borrowed name repeats text found elsewhere, so it must not come
+        // between two controls.
+        named(&mut plain, true);
         // Last, so "on" or "off" never lands inside text split over two controls.
         for t in self.targets.iter().filter(|t| !t.state.is_empty()) {
             plain.push_str(&t.state);
