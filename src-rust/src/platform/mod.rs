@@ -602,9 +602,11 @@ pub fn name_unnamed(unnamed: &[Unnamed], captions: &[Caption], toggles: &[Rect])
     };
     let blocked = |u: &Unnamed, from: f64, to: f64| {
         let y = u.rect.center().1;
+        // Any overlap counts: a menu that starts before the span can hold the
+        // text inside it.
         toggles
             .iter()
-            .any(|t| *t != u.rect && t.x > from && t.x < to && y >= t.y && y <= t.y + t.h)
+            .any(|t| *t != u.rect && t.x < to && t.x + t.w > from && y >= t.y && y <= t.y + t.h)
     };
     let mut claimed = vec![false; captions.len()];
     let mut names = vec![None; unnamed.len()];
@@ -614,8 +616,9 @@ pub fn name_unnamed(unnamed: &[Unnamed], captions: &[Caption], toggles: &[Rect])
         let title = captions
             .iter()
             .enumerate()
-            .filter(|(_, c)| {
-                near(c, u)
+            .filter(|(at, c)| {
+                !claimed[*at]
+                    && near(c, u)
                     && c.rect.x >= end - 4.
                     && c.rect.x - end <= TITLE_AFTER
                     && !blocked(u, u.rect.x, c.rect.x)
@@ -630,7 +633,7 @@ pub fn name_unnamed(unnamed: &[Unnamed], captions: &[Caption], toggles: &[Rect])
         if names[i].is_some() {
             continue;
         }
-        names[i] = captions
+        let name = captions
             .iter()
             .enumerate()
             .filter(|(at, c)| {
@@ -640,8 +643,11 @@ pub fn name_unnamed(unnamed: &[Unnamed], captions: &[Caption], toggles: &[Rect])
                     && u.rect.x - (c.rect.x + c.rect.w) <= NAME_BEFORE
                     && !blocked(u, c.rect.x, u.rect.x)
             })
-            .max_by(|a, b| a.1.rect.x.total_cmp(&b.1.rect.x))
-            .map(|(_, c)| c.text.clone());
+            .max_by(|a, b| a.1.rect.x.total_cmp(&b.1.rect.x));
+        if let Some((at, c)) = name {
+            claimed[at] = true;
+            names[i] = Some(c.text.clone());
+        }
     }
     unnamed
         .iter()

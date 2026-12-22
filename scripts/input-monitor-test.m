@@ -180,12 +180,27 @@ static void checkRows(void) {
     accessibilityGranted = false;
 }
 
+// Every switch and menu is listed, and nothing borrows a name when some are not.
+static void checkBlockers(void) {
+    accessibilityGranted = true;
+    CGRect at = CGRectMake(10, 40, 20, 20);
+    NSDictionary *bare = element(@"AXCheckBox", at, @{@"AXValue": @0});
+    NSDictionary *tree = readTree(@[bare, element(@"AXMenuButton", at, @{@"AXTitle": @"More"})]);
+    assert([tree[@"toggles"] count] == 2 && [tree[@"unnamed"] count] == 1);
+    NSMutableArray *many = [NSMutableArray arrayWithObject:bare];
+    for (int i = 0; i < 240; i++) [many addObject:element(@"AXMenuButton", at, @{@"AXTitle": @"More"})];
+    tree = readTree(many);
+    assert([tree[@"toggles"] count] == 240 && [tree[@"unnamed"] count] == 0);
+    accessibilityGranted = false;
+}
+
 int main(void) {
     @autoreleasepool {
         checkWindows();
         alarm(8);
         checkStates();
         checkRows();
+        checkBlockers();
         pid_t target = getpid() + 1, other = getpid() + 2;
         assert(floatingPanelNeedsProof(NSFloatingWindowLevel, other, target));
         assert(!floatingPanelNeedsProof(NSNormalWindowLevel, other, target));

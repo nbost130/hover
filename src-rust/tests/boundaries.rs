@@ -1977,6 +1977,30 @@ fn a_name_is_not_shared_or_taken_across_another_switch() {
 }
 
 #[test]
+fn one_caption_never_names_two_controls() {
+    // Two boxes drawn over each other, both with the title on the right.
+    let boxes = [
+        unnamed("AXCheckBox", 100., false),
+        unnamed("AXCheckBox", 101., false),
+    ];
+    assert_eq!(names(&boxes, &[caption("Title", 128.)], &[]), ["Title"]);
+    // And both with the name before them.
+    let switches = [
+        unnamed("AXCheckBox", 300., true),
+        unnamed("AXCheckBox", 301., true),
+    ];
+    assert_eq!(names(&switches, &[caption("Wi-Fi", 100.)], &[]), ["Wi-Fi"]);
+}
+
+#[test]
+fn a_name_is_not_taken_from_inside_or_across_a_menu() {
+    let u = [unnamed("AXCheckBox", 500., true)];
+    // The menu starts left of its own text and ends before the switch.
+    let menu = at(90., 100., 120.);
+    assert!(names(&u, &[caption("Format", 100.)], &[u[0].rect, menu]).is_empty());
+}
+
+#[test]
 fn a_row_named_from_its_text_is_reviewed_and_borrowing_changes_the_identity() {
     // The shape the Mac tree reader sends for a row.
     let row: Target = serde_json::from_value(serde_json::json!({

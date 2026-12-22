@@ -1262,6 +1262,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
         // Controls without a name, the text that may name them, and every switch.
         NSMutableArray *unnamed = [NSMutableArray new], *captions = [NSMutableArray new],
                        *toggles = [NSMutableArray new];
+        BOOL togglesCut = NO;
         CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
         while (stack.count > 0 && ++count <= 1800 && CFAbsoluteTimeGetCurrent() - start < .7) {
             id obj = stack.lastObject;
@@ -1376,9 +1377,13 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                     }];
                 unnamedRow = NO;
             }
-            if (visible && toggles.count < 240 &&
-                ([stateful containsObject:role] || [role isEqual:@"AXPopUpButton"]))
-                [toggles addObject:box(r)];
+            if (visible && ([stateful containsObject:role] || [role isEqual:@"AXPopUpButton"] ||
+                            [role isEqual:@"AXMenuButton"])) {
+                if (toggles.count < 240)
+                    [toggles addObject:box(r)];
+                else
+                    togglesCut = YES;
+            }
             if ([stateful containsObject:role] && shown && enabled && !label.length && unnamed.count < 60)
                 [unnamed addObject:@{
                     @"role" : role,
@@ -1432,7 +1437,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                         @"post_engagement":postEngagement},
             @"spans" : spans,
             @"states" : states,
-            @"unnamed" : unnamed,
+            @"unnamed" : togglesCut ? @[] : unnamed,
             @"captions" : captions,
             @"toggles" : toggles,
             @"values" : values,
