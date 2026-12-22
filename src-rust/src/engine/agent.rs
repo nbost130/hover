@@ -1234,7 +1234,8 @@ impl Run<'_> {
                     history.push("The window changed before the last choice was sent, so nothing was sent. Choose again from this window.".into());
                     continue;
                 }
-                Err(error) if nothing_sent(&error) => another_way!(error),
+                // Moving every time is a reason to try something else.
+                Err(error) if nothing_sent(&error) || error.is::<Moved>() => another_way!(error),
                 Err(error) => match error.downcast_ref::<platform::Partial>() {
                     // Only the click that focuses the field went out. Clicking
                     // a text field again is harmless.
@@ -1295,6 +1296,7 @@ impl Run<'_> {
                         ..now
                     });
                     failures.clear();
+                    moved = 0;
                     closed = true;
                     last_verified = true;
                     expected = None;
@@ -1354,6 +1356,7 @@ impl Run<'_> {
                 item = Some(format!("moved {turn}"));
             }
             failures.clear();
+            moved = 0;
             looked_up = (types && guard::looks_up(&action.target)).then_some(here);
             let landed = (after_frame.window.pid, after_frame.window.id);
             if commits {

@@ -313,7 +313,11 @@ impl DesktopDriver for Device {
                     text: format!("Entry {sent}"),
                     ..Default::default()
                 });
-                vec![button("Next", 500.)]
+                let mut next = button("Next", 500.);
+                if self.window.moved.load(SeqCst) {
+                    next.rect.x = 300.;
+                }
+                vec![next]
             };
         }
         if self.intrudes && sent > 0 {
@@ -564,6 +568,8 @@ struct Script {
     prior: Mutex<Vec<(String, PlanningContext)>>,
     routing: Mutex<Vec<PlanningContext>>,
     route_views: Mutex<Vec<String>>,
+    /// Runs while the planner is choosing, after it was given the window.
+    meanwhile: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 #[async_trait]
 impl Brain for Script {
@@ -659,6 +665,9 @@ impl Brain for Script {
             assert_eq!(told, !f.jpeg.is_empty());
         }
         screens.push(frame.is_some());
+        if let Some(happens) = self.meanwhile.lock().unwrap().as_mut() {
+            happens();
+        }
         self.queue
             .lock()
             .unwrap()
@@ -698,6 +707,7 @@ impl Scenario {
             prior: Mutex::new(vec![]),
             routing: Mutex::new(vec![]),
             route_views: Mutex::new(vec![]),
+            meanwhile: Mutex::new(None),
         });
         let rt = Arc::new(
             Runtime::new(
@@ -3327,4 +3337,42 @@ async fn a_window_that_cannot_be_read_after_an_input_leaves_it_unconfirmed() {
         // The planner is not asked about a window it may not see.
         assert_eq!(lab.screens(), [true]);
     }
+}
+
+#[tokio::test]
+async fn a_window_that_moves_now_and_then_does_not_use_up_the_task() {
+    const GOAL: &str = "Show me the entry four further on";
+    let next = |moving: Vec<usize>, turns: usize| {
+        let lab = yolo(
+            Device {
+                pages: true,
+                ..Default::default()
+            },
+            (0..turns).map(|_| click("Next")).chain([done()]).collect(),
+        );
+        let (d, mut turn) = (lab.d.clone(), 0);
+        *lab.plan.meanwhile.lock().unwrap() = Some(Box::new(move || {
+            turn += 1;
+            if moving.contains(&turn) {
+                d.window.moved.fetch_xor(true, SeqCst);
+            }
+        }));
+        lab
+    };
+    // The planner turns during which the window moves, and the clicks around.
+    for (moving, clicks) in [
+        // Four harmless moves, each followed by a step that was sent.
+        (vec![1, 3, 5, 7], 4),
+        // Four in a row, then it holds still.
+        (vec![1, 2, 3, 4], 1),
+    ] {
+        let lab = next(moving.clone(), moving.len() + clicks);
+        lab.run(GOAL).await.unwrap();
+        assert_eq!(lab.clicks(), clicks, "{moving:?}");
+    }
+    // A window that never holds still is still given up on.
+    let lab = next((1..=12).collect(), 12);
+    let e = lab.run(GOAL).await.unwrap_err().to_string();
+    assert!(e.contains("target moved"), "{e}");
+    assert_eq!(lab.clicks(), 0);
 }
