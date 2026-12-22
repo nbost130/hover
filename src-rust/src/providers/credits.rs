@@ -3,7 +3,7 @@
 use super::*;
 use crate::endpoint::{MESSAGES_MAX_OUTPUT, RESPONSES_MAX_OUTPUT};
 use crate::settings::{data_dir, CodexPreset, Unbilled};
-use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::path::Path;
@@ -18,6 +18,54 @@ pub(crate) fn route(p: &Prefs, mode: Mode, origin: Origin) -> bool {
         && p.routes_subscriptions()
         && origin != Origin::Mcp
         && mode != Mode::Background
+}
+/// Why a credit call was not used. Fixed phrases only: provider error text can
+/// carry account details and is never shown.
+#[derive(Debug)]
+struct Why(&'static str);
+impl std::fmt::Display for Why {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+const NOT_VERIFIED: &str = "this API account is not verified";
+fn reason(e: &anyhow::Error) -> &'static str {
+    if let Some(why) = e.downcast_ref::<Why>() {
+        return why.0;
+    }
+    if e.downcast_ref::<rusqlite::Error>().is_some() {
+        return "the credit ledger is unavailable";
+    }
+    // Only the fixed wording of `settings::request` is matched.
+    let message = e.to_string();
+    let Some(rest) = message.strip_prefix("Credit API ") else {
+        return "the credit route failed";
+    };
+    let status = rest
+        .strip_prefix("returned ")
+        .and_then(|s| s.split_whitespace().next());
+    match status {
+        Some("401" | "403") => "the API rejected the key",
+        Some("402") => "the account has no credit left",
+        Some("429") => "the API is rate limiting",
+        Some(_) => "the API returned an error",
+        None if rest == "timed out" => "the API timed out",
+        None if rest == "could not connect" => "the API could not be reached",
+        None => "the API reply was incomplete",
+    }
+}
+/// The credit fallbacks of a finished run, as `route: reason` lines.
+pub(crate) fn fallbacks(record: &Value) -> impl Iterator<Item = &str> {
+    record["fallbacks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|line| {
+            [OPENAI.label, ANTHROPIC.label]
+                .iter()
+                .any(|l| line.starts_with(l))
+        })
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Route {
@@ -117,6 +165,11 @@ impl Route {
     pub(super) fn label(self) -> &'static str {
         self.rate().label
     }
+    /// Keeps why this route was passed over, for the run's trace.
+    pub(super) fn passed_over(self, e: &anyhow::Error) {
+        let why = format!("{}, using subscription", reason(e));
+        crate::trace::fallback(self.label(), &why);
+    }
     pub(super) fn prefs(self) -> Prefs {
         let rate = self.rate();
         let mut prefs = Prefs {
@@ -132,7 +185,7 @@ impl Route {
     fn binding(self, k: &Keys) -> Result<Vec<u8>> {
         ensure!(
             matches!(k.sources().get(self.name()), Some(&"vault" | &"home")),
-            "No saved key"
+            Why("no saved key")
         );
         Ok(Sha256::digest(k.need(self.name())?.as_bytes()).to_vec())
     }
@@ -186,12 +239,14 @@ impl Route {
     ) -> Result<i64> {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !bench {
-            let approved: Vec<u8> = tx.query_row(
-                "SELECT binding FROM approvals WHERE provider=?",
-                [self.name()],
-                |r| r.get(0),
-            )?;
-            ensure!(approved == binding, "Verify the new account first");
+            let approved: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT binding FROM approvals WHERE provider=?",
+                    [self.name()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            ensure!(approved.as_deref() == Some(binding), Why(NOT_VERIFIED));
         }
         let (all, tests, recent): (i64, i64, i64) = tx.query_row(
             "SELECT coalesce(sum(amount),0),coalesce(sum(amount*bench),0),
@@ -201,8 +256,12 @@ impl Route {
         )?;
         let hold = self.hold(bench);
         ensure!(
-            recent == 0 && all <= 90 * USD - hold && (!bench || tests <= USD - hold),
-            "Credit limit or pending request"
+            recent == 0,
+            Why("an earlier credit call did not finish, waiting a minute")
+        );
+        ensure!(
+            all <= 90 * USD - hold && (!bench || tests <= USD - hold),
+            Why("the local credit limit is reached")
         );
         tx.execute(
             "INSERT INTO calls(provider,at,amount,bench,pending) VALUES(?,?,?,?,1)",
@@ -237,7 +296,7 @@ impl Route {
             "credit",
             json!({"provider":self.name(),"usd":amount as f64/USD as f64,"benchmark":bench}),
         );
-        answer
+        answer.context(Why("the API reply was unusable"))
     }
     /// Runs one request against the ledger. Its row is written as `charge`
     /// before anything is sent, never as the hold, so a timeout, a cancel, an
@@ -252,7 +311,9 @@ impl Route {
         charge: i64,
         request: impl Future<Output = Result<(Result<String>, Value)>>,
     ) -> Result<(Result<String>, i64)> {
-        let id = self.reserve(&mut open(path)?, binding, bench, now(), charge)?;
+        let mut db = open(path).context(Why(NOT_VERIFIED))?;
+        let id = self.reserve(&mut db, binding, bench, now(), charge)?;
+        drop(db);
         let (answer, usage) = match request.await {
             Ok(reply) => reply,
             Err(e) => {
@@ -263,10 +324,15 @@ impl Route {
                 return Err(e);
             }
         };
-        let amount = self.price(&usage).context("No valid API usage")?;
+        let amount = self
+            .price(&usage)
+            .context(Why("the API reported no usage"))?;
         // Record what the provider reports, even when it is more than expected.
         self.settle(path, id, amount, false)?;
-        ensure!(amount <= self.hold(bench), "Unexpected API usage");
+        ensure!(
+            amount <= self.hold(bench),
+            Why("the API reported more usage than expected")
+        );
         Ok((answer, amount))
     }
     fn settle(self, path: &Path, id: i64, amount: i64, pending: bool) -> Result<()> {
@@ -435,6 +501,61 @@ mod tests {
         let closed = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
         let got = crate::settings::request(http.post(format!("http://{closed}")), "Credit API");
         assert!(got.await.unwrap_err().is::<Unbilled>());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn the_reason_for_a_fallback_is_kept_as_a_fixed_phrase() -> Result<()> {
+        let trace = std::sync::Arc::new(crate::trace::Trace::default());
+        let route = Route::Desktop;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("usage.sqlite");
+        crate::trace::scope(trace.clone(), async {
+            // No saved key: stops before the ledger or any request.
+            let http = Client::new();
+            let keys = Keys::default();
+            let got = route.call(&http, &keys, "x", None, true, false);
+            route.passed_over(&got.await.unwrap_err());
+            let nothing = || std::future::pending::<Result<(Result<String>, Value)>>();
+            // No ledger yet, then a ledger with no approval.
+            let got = route.metered(&path, b"a", false, 1, nothing()).await;
+            route.passed_over(&got.unwrap_err());
+            let db = Connection::open(&path)?;
+            initialize(&db)?;
+            let got = route.metered(&path, b"a", false, 1, nothing()).await;
+            route.passed_over(&got.unwrap_err());
+            db.execute("INSERT INTO approvals VALUES('anthropic',?)", [b"a"])?;
+            for error in [
+                "Credit API timed out",
+                "Credit API returned 429 Too Many Requests. Rate limited, try again later",
+                "Credit API returned 400 Bad Request. org-1234 is over its balance",
+                "surprise from account org-1234",
+            ] {
+                route.passed_over(&anyhow::anyhow!(error));
+            }
+            db.execute(
+                "INSERT INTO calls(provider,at,amount,bench,pending) VALUES('anthropic',?,?,0,0)",
+                params![now(), 90 * USD],
+            )?;
+            let got = route.metered(&path, b"a", false, 1, nothing()).await;
+            route.passed_over(&got.unwrap_err());
+            anyhow::Ok(())
+        })
+        .await?;
+        let record = trace.summary();
+        let kept: Vec<_> = fallbacks(&record).collect();
+        let expected = [
+            "no saved key",
+            "this API account is not verified",
+            "the API timed out",
+            "the API is rate limiting",
+            "the API returned an error",
+            "the credit route failed",
+            "the local credit limit is reached",
+        ]
+        .map(|why| format!("Sonnet 4.6 · Claude API: {why}, using subscription"));
+        assert_eq!(kept, expected);
+        assert!(!record.to_string().contains("org-1234"));
         Ok(())
     }
 
