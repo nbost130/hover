@@ -424,7 +424,7 @@ export class Conversation {
         if (!this.muted) this.update('Listening')
         break
       case 'requested_stop':
-        if (!this.interrupt()) this.toggleMute().catch(() => {})
+        this.stopSpeaking()
         break
       case 'turn': {
         this.replyInFlight = this.skipReply = false
@@ -502,6 +502,12 @@ export class Conversation {
       return true
     }
     return false
+  }
+  // Stop and Space silence the reply, or mute a live mic when there is none.
+  // They never open a muted mic: only an explicit mic control does that.
+  stopSpeaking() {
+    if (this.interrupt() || this.muted) return
+    this.toggleMute().catch(() => {})
   }
   async toggleMute() {
     if (!this.open || !this.ready) return

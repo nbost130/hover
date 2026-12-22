@@ -803,3 +803,68 @@ test('Store refusals end the live lookup before any challenge, polling or page i
   assert.equal(inspect('', '', 'You do not have permission to access this page.').storeDenied, true)
   assert.equal(inspect('Best Buy', 'Loading products'), null)
 })
+
+// Runs the shipped keydown handler, so Space is tested as the floating bar wires it.
+function pressSpace(voice) {
+  const app = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
+  const handler = app.slice(app.indexOf('let lastEsc = -1000'), app.indexOf('// An automated launch check'))
+  let keydown
+  runInNewContext('(function () {' + handler + ')()', {
+    document: { addEventListener: (_name, listener) => (keydown = listener) },
+    floating: true,
+    main: false,
+    widgetView: 'compact',
+    state: { prefs: { voice: voice.service } },
+    voice,
+    $: () => null,
+    protect: (_button, action) => action(),
+  })
+  keydown({ code: 'Space', key: ' ', isTrusted: true, target: { closest: () => null }, preventDefault() {} })
+}
+function connectedCall(service, muted) {
+  const track = { enabled: !muted, stop() {} }
+  const voice = new Conversation(
+    async () => {},
+    () => {},
+  )
+  Object.assign(voice, { service, muted, open: true, ready: true, id: 'active' })
+  voice.media = { getAudioTracks: () => [track], getTracks: () => [track] }
+  return { voice, track }
+}
+
+test('Space, Stop and an interrupt never open a muted microphone', async () => {
+  const stops = [pressSpace, (voice) => voice.receive({ type: 'requested_stop' })]
+  for (const service of ['gemini', 'gemini4', 'duplex', 'fish', 'fish_realtime']) {
+    for (const stop of stops) {
+      const { voice, track } = connectedCall(service, true)
+      for (let press = 0; press < 3; press++) {
+        stop(voice)
+        assert(voice.muted && !track.enabled, service)
+      }
+      voice.receive({ type: 'interrupt' })
+      assert(voice.muted && !track.enabled, service)
+
+      // Silencing a queued reply leaves the mute alone as well.
+      let playing = true
+      voice.player = { active: () => playing, stop: () => (playing = false) }
+      stop(voice)
+      assert(!playing && voice.muted && !track.enabled, service)
+      await voice.end()
+    }
+  }
+})
+
+test('Space and Stop silence a reply first, then can only mute a live microphone', async () => {
+  for (const stop of [pressSpace, (voice) => voice.receive({ type: 'requested_stop' })]) {
+    const { voice, track } = connectedCall('gemini', false)
+    let playing = true
+    voice.player = { active: () => playing, stop: () => (playing = false) }
+    stop(voice)
+    assert(!playing && !voice.muted && track.enabled)
+    stop(voice)
+    assert(voice.muted && !track.enabled)
+    stop(voice)
+    assert(voice.muted && !track.enabled)
+    await voice.end()
+  }
+})

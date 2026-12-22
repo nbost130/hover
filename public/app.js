@@ -1774,7 +1774,7 @@ async function init() {
       if (state?.prefs.voice === 'text') return
       e.preventDefault()
       if (floating && voice.open) {
-        if (!voice.interrupt()) protect(null, () => voice.toggleMute())
+        voice.stopSpeaking()
       } else if (main && connected) protect(null, () => send('voice_interrupt'))
       else protect(null, toggleVoice)
     }
