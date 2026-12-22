@@ -153,6 +153,10 @@ pub struct Frame {
     /// Set by the runtime only on an observed, same-window transition.
     #[serde(skip)]
     pub previous_click_removed: bool,
+    /// Set by the runtime only: the user has not agreed to this window's app,
+    /// so its text is not checked yet and no model may see it.
+    #[serde(skip)]
+    pub unchecked: bool,
     /// Set by the runtime only, from the user's own approvals.
     #[serde(skip)]
     pub cleared: Cleared,

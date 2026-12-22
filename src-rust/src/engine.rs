@@ -15,7 +15,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
@@ -336,6 +336,8 @@ struct Run<'a> {
     workflow_uncertain: bool,
     /// A card was answered for the action about to be sent.
     asked: bool,
+    /// The request and the apps it may read, once the agent loop knows them.
+    agreed: Option<(String, HashSet<u32>)>,
     workflow_parent: Option<String>,
     cleared: HashMap<(u32, u64), Cleared>,
 }
@@ -1875,6 +1877,7 @@ impl Runtime {
             workflow_steps: Vec::new(),
             workflow_uncertain: false,
             asked: false,
+            agreed: None,
             workflow_parent: None,
             cleared: HashMap::new(),
         })
@@ -2303,6 +2306,7 @@ impl Runtime {
             workflow_steps: Vec::new(),
             workflow_uncertain: false,
             asked: false,
+            agreed: None,
             workflow_parent: None,
             cleared: HashMap::new(),
         };
@@ -3424,7 +3428,10 @@ impl Run<'_> {
                 {
                     None
                 }
-                Ok(frame) => Some(self.check_agent_frame(frame).await?),
+                Ok(frame) => {
+                    self.ask_before_resuming(goal, &frame).await?;
+                    Some(self.check_agent_frame(frame).await?)
+                }
                 Err(_) => None,
             }
         } else {
