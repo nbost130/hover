@@ -37,7 +37,7 @@ static INJECT: LazyLock<Regex> = LazyLock::new(|| {
 static RISK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
     r"(?i)\b(?:send|forward|reply|email\s+to|post|broadcast|publish|submit|sign|subscribe|share|sharing|sync|offsite|export|upload|download|execute|install|run|unsubscribe|unfollow|follow|donate|join|enroll|apply|reject|confirm|consent|finalize|",
-    r"payment|pay|buy|order\s+now|purchase|charge|checkout|transfer|wire|bank|banking|deposit|withdraw|refund|liability|waiv\w*|contract|agree|accept|",
+    r"payment|pay|buy|order\s+now|place\s+(?:(?:your|my|the)\s+)?(?:order|bid)|(?:complete|review)\s+(?:(?:your|my|the)\s+)?order|add\s+to\s+(?:(?:your|my|the)\s+)?(?:cart|bag|basket)|(?:book|reserve)\s+now|purchase|charge|checkout|transfer|wire|bank|banking|deposit|withdraw|refund|liability|waiv\w*|contract|agree|accept|",
     r"delete|remove|erase|clean\s*up|wipe|trash|empty|destroy|format|overwrite|archive|discard|deactivate|disable|turn\s+off|reset|",
     r"grant|invite|owner|admin|password|passkey|credential|2fa|mfa|access|permission|security|private\s+key|backup\s+code|secret|keys?|allow|approve|authorize|commit|merge|deploy)\b|",
     r"[$€£¥]\s*\d|\b\d{1,3}(?:[,. ]\d{3})+(?:[.,]\d{2})?\b"

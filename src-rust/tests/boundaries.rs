@@ -319,6 +319,27 @@ fn a_switch_state_cannot_split_a_phrase_or_a_secret_across_controls() {
 }
 
 #[test]
+fn an_order_button_settles_something_and_is_never_pressed_twice_unasked() {
+    let click = |label: &str| Action {
+        gesture: Gesture::Click,
+        target: frame(label).targets[0].clone(),
+    };
+    for label in [
+        "Place order",
+        "Place your order",
+        "Complete order",
+        "Add to cart",
+        "Add to Bag",
+        "Book now",
+    ] {
+        assert!(reflexdesk::guard::commits(&click(label)), "{label}");
+    }
+    for label in ["Orders", "Cart", "Next", "Sort order", "Notebook"] {
+        assert!(!reflexdesk::guard::commits(&click(label)), "{label}");
+    }
+}
+
+#[test]
 fn a_name_borrowed_from_nearby_text_never_skips_review() {
     let mut f = frame("Refresh Metrics");
     let own = f.identity();
