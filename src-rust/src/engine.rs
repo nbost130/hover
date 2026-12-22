@@ -2083,6 +2083,10 @@ impl Runtime {
             id.len() <= 100 && !id.is_empty() && goal.len() <= 4096 && !goal.trim().is_empty(),
             "Enter a short goal"
         );
+        // Classification can take seconds and runs before this task has a
+        // ticket, so watch both stop paths across that gap.
+        let mut stops = self.stop_events.subscribe();
+        let emergency = self.lock.emergencies();
         let said = goal.trim();
         let trace = Arc::new(crate::trace::Trace::default());
         // When no local rule recognizes the wording, ask the intent
@@ -2118,11 +2122,21 @@ impl Runtime {
                     .unwrap_or_default(),
                 ..Default::default()
             };
-            crate::trace::scope(
+            let classify = crate::trace::scope(
                 trace.clone(),
                 Box::pin(self.brain.understand(&session, said, &context)),
-            )
-            .await
+            );
+            tokio::pin!(classify);
+            loop {
+                let changed = self.lock.notified();
+                ensure!(self.lock.emergencies() == emergency, "Stopped");
+                tokio::select! {
+                    biased;
+                    _ = stops.changed() => bail!("Stopped"),
+                    _ = changed => continue,
+                    answer = &mut classify => break answer,
+                }
+            }
         } else {
             None
         };
@@ -2243,6 +2257,10 @@ impl Runtime {
                 .lock
                 .begin()
                 .context("Finish or stop your current task first")?;
+            if stops.has_changed().unwrap_or(true) || self.lock.emergencies() != emergency {
+                self.lock.finish(t);
+                bail!("Stopped");
+            }
             // These routes use the browser's open commands. Mouse motion
             // cannot interfere with their input, and each launch checks focus.
             if resume_grok || post_tabs.is_some() {

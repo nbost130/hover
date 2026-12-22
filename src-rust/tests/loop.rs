@@ -184,6 +184,9 @@ impl DesktopDriver for TestWindow {
     }
 }
 struct Decisions {
+    classifying: tokio::sync::Notify,
+    /// Stop is pressed just as the classifier answers.
+    stop_on_answer: std::sync::Mutex<Option<Arc<Runtime>>>,
     /// Score the screen as suspicious only when verifying the result.
     late_doubt: AtomicBool,
     calls: AtomicUsize,
@@ -192,6 +195,21 @@ struct Decisions {
 }
 #[async_trait]
 impl Brain for Decisions {
+    async fn understand(
+        &self,
+        _: &Session<'_>,
+        goal: &str,
+        _: &reflexdesk::workflow::PlanningContext,
+    ) -> Option<Understood> {
+        if goal == "Find my weekly metrics" {
+            self.classifying.notify_one();
+            std::future::pending::<()>().await;
+        }
+        if let Some(rt) = self.stop_on_answer.lock().unwrap().take() {
+            rt.stop();
+        }
+        None
+    }
     async fn route(
         &self,
         _: &Session<'_>,
@@ -250,6 +268,8 @@ impl Lab {
         let temp = tempfile::tempdir().unwrap();
         let d = Arc::new(win);
         let b = Arc::new(Decisions {
+            classifying: Default::default(),
+            stop_on_answer: Default::default(),
             late_doubt: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
             delay,
@@ -294,6 +314,43 @@ impl Lab {
     }
     fn count(&self) -> usize {
         self.d.writes.load(SeqCst)
+    }
+}
+#[tokio::test]
+async fn stopping_during_classification_prevents_a_late_desktop_task() {
+    for stop in ["button", "escape", "as it answers"] {
+        let lab = Lab::new(Default::default(), 0, false);
+        *lab.rt.mode.lock().unwrap() = Mode::Yolo;
+        let goal = if stop == "as it answers" {
+            *lab.b.stop_on_answer.lock().unwrap() = Some(lab.rt.clone());
+            "Find my monthly metrics"
+        } else {
+            "Find my weekly metrics"
+        };
+        let rt = lab.rt.clone();
+        let task =
+            tokio::spawn(
+                async move { rt.run("classify".into(), goal.into(), Origin::Local).await },
+            );
+        if stop != "as it answers" {
+            tokio::time::timeout(Duration::from_secs(3), lab.b.classifying.notified())
+                .await
+                .unwrap();
+        }
+        if stop == "button" {
+            lab.rt.stop();
+        } else if stop == "escape" {
+            lab.rt.lock.input(true, 100);
+            lab.rt.lock.input(true, 300);
+        }
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap_or_else(|_| panic!("{stop}: still classifying"))
+            .unwrap();
+        let said = result.map(|v| v.to_string()).map_err(|e| e.to_string());
+        assert_eq!(said, Err("Stopped".into()), "{stop}");
+        assert_eq!(lab.rt.lock.state(), "idle");
+        assert_eq!(lab.count(), 0, "{stop}");
     }
 }
 #[tokio::test]
