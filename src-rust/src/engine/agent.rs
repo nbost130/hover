@@ -290,6 +290,7 @@ impl Run<'_> {
         let mut count = 0;
         let mut submissions = 0;
         let mut last_verified = false;
+        let mut flipped = false;
         let mut moved = 0;
         let current_view = references_current_view(goal);
         let navigation_first = initial_view.is_none() && wants_navigation(goal) && !current_view;
@@ -483,6 +484,22 @@ impl Run<'_> {
                     }
                     ensure!(count >= required_actions(goal, submissions),
                         "The execution model stopped before completing all requested steps. Check the current window.");
+                    // A flip shows the click landed, not that it went the way
+                    // the request asked. The model judges that from the window.
+                    if last_verified && flipped {
+                        let view = clean.as_ref().context("No window available")?;
+                        let verify =
+                            Step::new(format!("Observe only. Verify this completed goal: {goal}"));
+                        let sent = history.last().map(String::as_str);
+                        last_verified = engine
+                            .brain
+                            .choose(c, view, &verify, sent, false)
+                            .await
+                            .is_ok_and(|v| {
+                                v.previous >= 0.75 && v.injection < 0.45 && v.valid(view).is_ok()
+                            });
+                        self.ready().await?;
+                    }
                     if !last_verified {
                         self.log(
                             "unverified",
@@ -782,6 +799,8 @@ impl Run<'_> {
                     json!({"answer":"I typed the text in TextEdit and verified it.","steps":1,"verified":true}),
                 );
             }
+            flipped |= matches!(action.gesture, Gesture::Click | Gesture::Double)
+                && f.switched(&after_frame, &action.target);
             if matches!(action.gesture, Gesture::Type { submit: true, .. }) {
                 submissions += 1;
             }

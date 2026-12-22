@@ -3514,8 +3514,8 @@ impl Run<'_> {
                             && !c.p.thumbnails
                             && next.is_some_and(|s| s.click_binding().is_some())));
                 // One frame can show a state the app then takes back.
-                let watch_switch = matches!(action.gesture, Gesture::Click)
-                    && action.target.has_switch_state();
+                let watch_switch =
+                    matches!(action.gesture, Gesture::Click) && action.target.has_switch_state();
                 let quick =
                     watch_button && verdict == Verdict::Allow && latest.observation_ms < 18.;
                 let schedule: &[u64] = if quick {
@@ -3579,10 +3579,9 @@ impl Run<'_> {
                 let gone = f.lost_target(&after, &action.target);
                 // "Click it" is done once it flips. "Turn it on" also depends on
                 // which way it went, so the model still judges that.
-                let judged = last
-                    && matches!(plan, DesktopPlan::Steps(_))
-                    && !(switched && s.click_binding().is_some());
-                let mut verified = gone || (switched && !judged);
+                let proven = switched && s.only_a_click();
+                let judged = last && matches!(plan, DesktopPlan::Steps(_)) && !proven;
+                let mut verified = gone || proven;
                 if judged && !gone {
                     let mut view = after.clone();
                     c.k.redactor.sanitize(&mut view, c.p.pixels);

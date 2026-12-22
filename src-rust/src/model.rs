@@ -458,6 +458,18 @@ impl Step {
             && (verb.eq_ignore_ascii_case("click") || verb.eq_ignore_ascii_case("tap")))
         .then_some(ClickBinding::Requested)
     }
+    /// A click with nothing said about what it should lead to, so a control
+    /// that flips either way has done what was asked.
+    pub(crate) fn only_a_click(&self) -> bool {
+        const MORE: [&str; 9] = [
+            "to", "so", "and", "then", "on", "off", "turn", "enable", "disable",
+        ];
+        self.click_binding().is_some()
+            && !self.goal.split_whitespace().any(|word| {
+                let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+                MORE.iter().any(|m| word.eq_ignore_ascii_case(m))
+            })
+    }
     /// Only narrow a click when a visible label is actually named. Preserve
     /// semantic targeting for requests like "click the icon beside the date".
     /// The same constraints apply to the prompt and the final action check.

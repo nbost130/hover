@@ -399,7 +399,11 @@ async fn stopping_during_classification_prevents_a_late_desktop_task() {
 
 #[tokio::test]
 async fn a_flipped_switch_confirms_a_click_but_turn_on_is_still_judged() {
-    for (goal, votes) in [("Click Refresh Metrics", 1), ("Turn on Refresh Metrics", 2)] {
+    for (goal, votes) in [
+        ("Click Refresh Metrics", 1),
+        ("Turn on Refresh Metrics", 2),
+        ("Click Refresh Metrics to turn it off", 2),
+    ] {
         let lab = Lab::new(
             TestWindow {
                 toggle: true,

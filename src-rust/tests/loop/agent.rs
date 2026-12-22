@@ -393,6 +393,8 @@ struct Script {
     prior: Mutex<Vec<(String, PlanningContext)>>,
     routing: Mutex<Vec<PlanningContext>>,
     route_views: Mutex<Vec<String>>,
+    /// The model's vote on a completed goal. Without one, asking fails.
+    verdict: Mutex<Option<f64>>,
 }
 #[async_trait]
 impl Brain for Script {
@@ -493,7 +495,19 @@ impl Brain for Script {
         _: Option<&str>,
         _: bool,
     ) -> Result<Pick> {
-        anyhow::bail!("Invalid element hint")
+        let Some(previous) = *self.verdict.lock().unwrap() else {
+            anyhow::bail!("Invalid element hint")
+        };
+        Ok(Pick {
+            choice: "window".into(),
+            previous,
+            confidence: 1.,
+            external: 0.,
+            injection: 0.,
+            clarity: 2.,
+            usage: Default::default(),
+            model: String::new(),
+        })
     }
 }
 
@@ -517,6 +531,7 @@ impl Scenario {
             prior: Mutex::new(vec![]),
             routing: Mutex::new(vec![]),
             route_views: Mutex::new(vec![]),
+            verdict: Mutex::new(None),
         });
         let rt = Arc::new(
             Runtime::new(
@@ -2647,16 +2662,20 @@ async fn textedit_never_retries_or_accepts_an_unrelated_edit() {
 }
 
 #[tokio::test]
-async fn a_flipped_switch_verifies_an_agent_click() {
-    let lab = Scenario::steps(
-        TestWindow {
-            toggle: true,
-            role: Some("AXCheckBox"),
-            ..Default::default()
-        },
-        vec![click("Refresh Metrics"), done()],
-    );
-    let result = lab.run(GOAL).await.unwrap();
-    assert_eq!(result["verified"], true);
-    assert_eq!(lab.clicks(), 1);
+async fn a_flipped_switch_verifies_an_agent_click_only_if_the_model_agrees() {
+    // The second vote stands for a switch that went the wrong way.
+    for (vote, verified) in [(Some(1.), true), (Some(0.), false), (None, false)] {
+        let lab = Scenario::steps(
+            TestWindow {
+                toggle: true,
+                role: Some("AXCheckBox"),
+                ..Default::default()
+            },
+            vec![click("Refresh Metrics"), done()],
+        );
+        *lab.plan.verdict.lock().unwrap() = vote;
+        let result = lab.run(GOAL).await.unwrap();
+        assert_eq!(result["verified"], verified, "{vote:?}");
+        assert_eq!(lab.clicks(), 1);
+    }
 }
