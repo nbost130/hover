@@ -197,9 +197,11 @@ pub(super) fn window_settling(error: &anyhow::Error) -> bool {
     let text = error.to_string();
     // With no controls yet, Hover falls back to pixels, which fails at once
     // without Screen Recording. The controls usually appear a moment later.
+    // A browser that is opening or busy also cannot finish its private check.
     text == "Front window changed during capture"
         || text.starts_with("That window closed or is still opening")
         || text.starts_with("Screen capture unavailable")
+        || text == guard::UNCHECKED_WINDOW
 }
 /// Failures that happen before any input is sent. The planner can look again
 /// and choose another way, so none of them has to end the task.

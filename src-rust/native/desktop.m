@@ -539,40 +539,65 @@ static bool chromeLabelIsPrivate(NSString *text) {
            [trimmed isEqual:@"leave incognito"] ||
            [trimmed isEqual:@"close incognito"];
 }
+// A read that timed out, or met an element destroyed meanwhile, is not the same
+// as an attribute the element lacks.
+static id checkedAttribute(AXUIElementRef e, NSString *k, bool *unread) {
+    CFTypeRef result = NULL;
+    AXError status = AXUIElementCopyAttributeValue(e, (__bridge CFStringRef)k, &result);
+    if (status == kAXErrorCannotComplete || status == kAXErrorInvalidUIElement) *unread = true;
+    return status == kAXErrorSuccess ? CFBridgingRelease(result) : nil;
+}
+// A tab costs about four nodes, so these ceilings are far beyond an ordinary
+// window with hundreds of tabs. Reaching one means the check did not finish.
+static const NSUInteger privateCheckNodes = 4096;
+static const CFAbsoluteTime privateCheckSeconds = 2.0;
 // Inspect only browser window chrome (never AXWebArea page content) so browsers
 // that omit "Incognito" or "Private" from AXTitle (such as Safari Private
 // Browsing or Chrome on macOS) are caught before any text or pixels are read.
-static bool browserWindowIsPrivate(AXUIElementRef window) {
-    if (!window) return false;
-    if (titleMentionsPrivate(validText(attribute(window, @"AXTitle"))) ||
-        titleMentionsPrivate(validText(attribute(window, @"AXDescription"))))
-        return true;
+// An incomplete check cannot authorize reading a page. It is reported apart from
+// a private window, so a caller may look again before giving up.
+typedef enum { RDWindowOrdinary = 0, RDWindowPrivate = 1, RDWindowUnchecked = 2 } RDPrivacy;
+static RDPrivacy windowPrivacy(AXUIElementRef window) {
+    if (!window) return RDWindowUnchecked;
+    bool unread = false;
+    if (titleMentionsPrivate(validText(checkedAttribute(window, @"AXTitle", &unread))) ||
+        titleMentionsPrivate(validText(checkedAttribute(window, @"AXDescription", &unread))))
+        return RDWindowPrivate;
+    if (unread) return RDWindowUnchecked;
     NSMutableArray *queue = [NSMutableArray arrayWithObject:(__bridge id)window];
     CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
-    for (NSUInteger i = 0; i < queue.count && i < 140 && CFAbsoluteTimeGetCurrent() - start < 0.04; i++) {
+    for (NSUInteger i = 0; i < queue.count; i++) {
+        if (CFAbsoluteTimeGetCurrent() - start >= privateCheckSeconds) return RDWindowUnchecked;
         AXUIElementRef el = (__bridge AXUIElementRef)queue[i];
-        NSString *role = validText(attribute(el, @"AXRole"));
+        NSString *role = validText(checkedAttribute(el, @"AXRole", &unread));
+        if (!role.length) return RDWindowUnchecked;
         if ([role isEqual:@"AXWebArea"] || [role isEqual:@"AXScrollArea"] ||
             [role isEqual:@"AXMenuBar"] || [role isEqual:@"AXMenu"])
             continue;
         if (i > 0 && ([role isEqual:@"AXButton"] || [role isEqual:@"AXMenuButton"] ||
                       [role isEqual:@"AXPopUpButton"] || [role isEqual:@"AXStaticText"] ||
                       [role isEqual:@"AXGroup"] || [role isEqual:@"AXToolbar"])) {
-            if (chromeLabelIsPrivate(validText(attribute(el, @"AXTitle"))) ||
-                chromeLabelIsPrivate(validText(attribute(el, @"AXDescription"))) ||
-                chromeLabelIsPrivate(validText(attribute(el, @"AXHelp"))) ||
-                chromeLabelIsPrivate(validText(attribute(el, @"AXValue"))))
-                return true;
+            if (chromeLabelIsPrivate(validText(checkedAttribute(el, @"AXTitle", &unread))) ||
+                chromeLabelIsPrivate(validText(checkedAttribute(el, @"AXDescription", &unread))) ||
+                chromeLabelIsPrivate(validText(checkedAttribute(el, @"AXHelp", &unread))) ||
+                chromeLabelIsPrivate(validText(checkedAttribute(el, @"AXValue", &unread))))
+                return RDWindowPrivate;
         }
-        id children = attribute(el, @"AXChildren");
+        id children = checkedAttribute(el, @"AXChildren", &unread);
+        if (unread) return RDWindowUnchecked;
+        // A window with nothing in it has no tree to check yet.
+        if (!i && (![children isKindOfClass:NSArray.class] || ![children count])) return RDWindowUnchecked;
         if ([children isKindOfClass:NSArray.class]) {
             for (id child in (NSArray *)children) {
-                if (queue.count >= 140) break;
+                if (queue.count >= privateCheckNodes) return RDWindowUnchecked;
                 [queue addObject:child];
             }
         }
     }
-    return false;
+    return RDWindowOrdinary;
+}
+static bool browserWindowIsPrivate(AXUIElementRef window) {
+    return windowPrivacy(window) != RDWindowOrdinary;
 }
 char *rd_launch_info(uint32_t expectedBrowser) {
     @autoreleasepool {
@@ -1125,6 +1150,7 @@ char *rd_post_info(int pid) {
         if (!win)
             return NULL;
         AXUIElementRef window = (__bridge AXUIElementRef)win;
+        if (atomic_load(&incognitoShieldOn) && browserWindowIsPrivate(window)) return NULL;
         NSString *title = validText(attribute(window, @"AXTitle"));
         if ([title localizedCaseInsensitiveContainsString:@"private"] ||
             [title localizedCaseInsensitiveContainsString:@"incognito"])
@@ -1174,33 +1200,69 @@ static double rectIoU(CGRect a, CGRect b) {
     double ua = CGRectGetWidth(a) * CGRectGetHeight(a) + CGRectGetWidth(b) * CGRectGetHeight(b) - ia;
     return ua > 0.0 ? ia / ua : 0.0;
 }
-bool rd_window_private(int pid, double x, double y, double w, double h) {
+// No public API maps an Accessibility window to its window server id.
+extern AXError _AXUIElementGetWindow(AXUIElementRef element, CGWindowID *window);
+// The app's windows front-most first: the focused window, then the main one,
+// then the app's own list.
+static NSArray *appWindows(AXUIElementRef app) {
+    NSMutableArray *windows = [NSMutableArray new];
+    for (NSString *key in @[ @"AXFocusedWindow", @"AXMainWindow" ]) {
+        id window = attribute(app, key);
+        if (window && ![windows containsObject:window]) [windows addObject:window];
+    }
+    id list = attribute(app, @"AXWindows");
+    if ([list isKindOfClass:NSArray.class])
+        for (id window in (NSArray *)list)
+            if (![windows containsObject:window]) [windows addObject:window];
+    return windows;
+}
+// 0 when the app will not say which window this is.
+static CGWindowID knownWindowID(AXUIElementRef element) {
+    CGWindowID found = 0;
+    return _AXUIElementGetWindow(element, &found) == kAXErrorSuccess ? found : 0;
+}
+// The Accessibility windows that can be one on-screen window: the one with that
+// id, else every one with those bounds whose id is unknown. A window with
+// another id is another window. Standard windows first, each group front-most
+// first.
+static NSArray *windowsForID(AXUIElementRef app, uint32_t wid, CGRect bounds) {
+    NSMutableArray *standard = [NSMutableArray new], *other = [NSMutableArray new];
+    for (id candidate in appWindows(app)) {
+        AXUIElementRef element = (__bridge AXUIElementRef)candidate;
+        CGWindowID found = knownWindowID(element);
+        if (found && found == wid) return @[ candidate ];
+        if (found || CGRectIsEmpty(bounds) || !closeRects(axBounds(element), bounds)) continue;
+        [[attribute(element, @"AXSubrole") isEqual:@"AXStandardWindow"] ? standard : other addObject:candidate];
+    }
+    return [standard arrayByAddingObjectsFromArray:other];
+}
+static id windowForID(AXUIElementRef app, uint32_t wid, CGRect bounds) {
+    return windowsForID(app, wid, bounds).firstObject;
+}
+// The Rust caller has already identified a browser. A window that cannot be
+// found must not be replaced with another window of the same process.
+// Returns an RDPrivacy value.
+int rd_window_private(int pid, uint32_t wid, double x, double y, double w, double h) {
     @autoreleasepool {
-        if (!atomic_load(&incognitoShieldOn) || !AXIsProcessTrusted()) return false;
-        NSRunningApplication *owner = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-        if (!owner || !isBrowserBundle(owner.bundleIdentifier)) return false;
+        if (!atomic_load(&incognitoShieldOn)) return RDWindowOrdinary;
+        if (!AXIsProcessTrusted() || pid <= 0) return RDWindowUnchecked;
         AXUIElementRef app = AXUIElementCreateApplication(pid);
-        AXUIElementSetMessagingTimeout(app, 0.08);
-        id win = attribute(app, @"AXFocusedWindow") ?: attribute(app, @"AXMainWindow");
-        CGRect target = CGRectMake(x, y, w, h);
-        if (win) {
-            CGRect f = axBounds((__bridge AXUIElementRef)win);
-            if (rectIoU(f, target) < 0.65) {
-                NSArray *windows = attribute(app, @"AXWindows");
-                for (id candidate in windows) {
-                    if (rectIoU(axBounds((__bridge AXUIElementRef)candidate), target) >= 0.65) {
-                        win = candidate;
-                        break;
-                    }
-                }
-            }
+        // A browser that misses this is refused, so allow it some time.
+        AXUIElementSetMessagingTimeout(app, 0.25);
+        NSArray *windows = windowsForID(app, wid, CGRectMake(x, y, w, h));
+        // Which of several twins gets captured is unknown, so each must pass.
+        // A private one settles the answer. An unfinished one does not.
+        RDPrivacy found = windows.count ? RDWindowOrdinary : RDWindowUnchecked;
+        for (id window in windows) {
+            RDPrivacy one = windowPrivacy((__bridge AXUIElementRef)window);
+            if (one != RDWindowOrdinary) found = one;
+            if (one == RDWindowPrivate) break;
         }
-        bool priv = win ? browserWindowIsPrivate((__bridge AXUIElementRef)win) : false;
         CFRelease(app);
-        return priv;
+        return found;
     }
 }
-char *rd_ax(int pid, double x, double y, double w, double h, const char *expectedPost) {
+char *rd_ax(int pid, uint32_t wid, double x, double y, double w, double h, const char *expectedPost) {
     @autoreleasepool {
         if (!AXIsProcessTrusted())
             return NULL;
@@ -1235,29 +1297,20 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                 return NULL;
             bounds = axBounds(window);
         } else {
-            CGRect candidate = win ? axBounds((__bridge AXUIElementRef)win) : CGRectZero;
-            BOOL exact = win && fabs(candidate.origin.x - x) <= 4 && fabs(candidate.origin.y - y) <= 4 &&
-                         fabs(candidate.size.width - w) <= 4 && fabs(candidate.size.height - h) <= 4;
-            if (!exact) {
-                id bestWin = (win && rectIoU(candidate, bounds) >= 0.80) ? win : nil;
-                double bestScore = bestWin ? rectIoU(candidate, bounds) : 0.0;
-                NSArray *windows = attribute(app, @"AXWindows");
-                win = nil;
-                for (id v in windows) {
-                    CGRect frame = axBounds((__bridge AXUIElementRef)v);
-                    if (fabs(frame.origin.x - x) <= 4 && fabs(frame.origin.y - y) <= 4 &&
-                        fabs(frame.size.width - w) <= 4 && fabs(frame.size.height - h) <= 4) {
-                        win = v;
-                        break;
-                    }
-                    double iou = rectIoU(frame, bounds);
+            // The window the private check looked at, chosen the same way.
+            win = windowForID(app, wid, bounds);
+            if (!win) {
+                // Some apps report a slightly different frame. A window with
+                // another known id is still another window.
+                double bestScore = 0.0;
+                for (id v in appWindows(app)) {
+                    if (knownWindowID((__bridge AXUIElementRef)v)) continue;
+                    double iou = rectIoU(axBounds((__bridge AXUIElementRef)v), bounds);
                     if (iou > bestScore && iou >= 0.80) {
                         bestScore = iou;
-                        bestWin = v;
+                        win = v;
                     }
                 }
-                if (!win)
-                    win = bestWin;
             }
             CFRelease(app);
         }
@@ -1990,7 +2043,7 @@ bool rd_focus(int pid, unsigned int wid) {
 }
 static bool systemPlane(NSDictionary *info, CGPoint point) {
     int layer = [info[(id)kCGWindowLayer] intValue];
-    if (layer != 21 && layer != 24)
+    if (layer != 20 && layer != 21 && layer != 23 && layer != 24)
         return false;
     CGDirectDisplayID display = 0;
     uint32_t count = 0;
@@ -2055,6 +2108,10 @@ static bool pointReaches(int pid, unsigned int window, CGPoint point) {
         dispatch_sync(dispatch_get_main_queue(), check);
     return exact && NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid;
 }
+static bool floatingPanelNeedsProof(int layer, pid_t owner, pid_t target) {
+    return layer == NSFloatingWindowLevel && owner > 0 && owner != getpid() && owner != target;
+}
+
 int rd_hit(int pid, unsigned int wid, double x, double y) {
     @autoreleasepool {
         if (!atomic_load(&listening))
@@ -2069,14 +2126,16 @@ int rd_hit(int pid, unsigned int wid, double x, double y) {
             if ([d[(id)kCGWindowNumber] unsignedIntValue] == wid &&
                 [d[(id)kCGWindowOwnerPID] intValue] == pid)
                 return verifyPoint && !pointReaches(pid, wid, p) ? 5 : 0;
-            // A window above the status layer may be a click-through overlay, such
-            // as a screen recorder's capture frame. Do not refuse on its layer
-            // alone: keep going and let the exact hit test below decide whether
-            // the point really reaches the target. An opaque window still fails
-            // that test. Hover's own windows are handled by the caller.
+            // A window above the status layer, or another app's floating panel,
+            // may be a click-through overlay, such as a screen recorder's capture
+            // frame. Do not refuse on its layer alone: keep going and let the
+            // exact hit test below decide whether the point really reaches the
+            // target. A window that takes the click still fails that test. Hover's
+            // own windows are handled by the caller.
+            int layer = [d[(id)kCGWindowLayer] intValue];
+            pid_t owner = [d[(id)kCGWindowOwnerPID] intValue];
             if (systemCursor(d) || systemPlane(d, p) ||
-                ([d[(id)kCGWindowLayer] intValue] >= 25 &&
-                 [d[(id)kCGWindowOwnerPID] intValue] != getpid())) {
+                (owner != getpid() && layer >= 25) || floatingPanelNeedsProof(layer, owner, pid)) {
                 verifyPoint = true;
                 continue;
             }
@@ -2595,11 +2654,19 @@ bool rd_window_action(int pid, uint32_t wid, int action, uint32_t targetDisplay)
     @autoreleasepool {
         if (!AXIsProcessTrusted() || pid <= 0 || !wid)
             return false;
+        NSDictionary *given = nil;
+        for (NSDictionary *entry in visibleWindows()) {
+            if ([entry[(id)kCGWindowNumber] unsignedIntValue] != wid ||
+                [entry[(id)kCGWindowOwnerPID] intValue] != pid) continue;
+            given = entry;
+            break;
+        }
+        if (!given) return false;
         AXUIElementRef app = AXUIElementCreateApplication(pid);
         AXUIElementSetMessagingTimeout(app, .12);
-        id focused = attribute(app, @"AXFocusedWindow") ?: attribute(app, @"AXMainWindow");
-        if (!focused) { CFRelease(app); return false; }
-        AXUIElementRef window = (__bridge AXUIElementRef)focused;
+        id target = windowForID(app, wid, windowRect(given));
+        if (!target) { CFRelease(app); return false; }
+        AXUIElementRef window = (__bridge AXUIElementRef)target;
         if (action == 5) {
             bool ok = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute, kCFBooleanTrue) == kAXErrorSuccess;
             CFRelease(app);

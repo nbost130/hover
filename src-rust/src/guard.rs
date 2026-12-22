@@ -262,6 +262,10 @@ pub fn browser_private_window(w: &WindowInfo) -> bool {
 fn is_private_text(s: &str) -> bool {
     VAULT_WINDOW.is_match(s) || (incognito_shield_enabled() && BROWSER_PRIVATE.is_match(s))
 }
+/// The private check could not finish. The window stays unread, and unlike a
+/// private one it is worth another look.
+pub const UNCHECKED_WINDOW: &str =
+    "Hover could not finish checking whether this window is private, so it was not read";
 pub fn private_window(w: &WindowInfo) -> bool {
     vault_window(w) || (incognito_shield_enabled() && browser_private_window(w))
 }

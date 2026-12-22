@@ -285,7 +285,8 @@ impl Run<'_> {
                     .map(|i: &crate::platform::LaunchInfo| i.pid)
             });
             let result = tokio::time::timeout(
-                Duration::from_millis(750),
+                // Longer than the two seconds the native window check may take.
+                Duration::from_millis(2500),
                 tokio::task::spawn_blocking(move || match post_browser {
                     Some(pid) => dev.post_info(pid),
                     None if auto_first => dev.launch_info_auto(),

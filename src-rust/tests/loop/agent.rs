@@ -77,6 +77,10 @@ struct Device {
     screen_text: Option<&'static str>,
     /// Text that is drawn in the window but not listed.
     drawn_text: Option<&'static str>,
+    /// Reads whose private check does not finish, as in a browser still opening.
+    unchecked_reads: AtomicUsize,
+    /// Models a browser whose window check takes this long to answer.
+    slow_check: Option<Duration>,
     /// Reads that fail after a launch because the new window is still moving.
     unsettled_reads: AtomicUsize,
 }
@@ -143,6 +147,13 @@ impl DesktopDriver for Device {
             "Focus a desktop window first"
         );
         let read = self.observations.fetch_add(1, SeqCst) + 1;
+        if self
+            .unchecked_reads
+            .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            anyhow::bail!(reflexdesk::guard::UNCHECKED_WINDOW);
+        }
         if !self.destinations.lock().unwrap().is_empty()
             && self
                 .unsettled_reads
@@ -534,6 +545,9 @@ impl DesktopDriver for Device {
         self.open_url_in(url, Some("Google Chrome"))
     }
     fn launch_info(&self, expected: Option<u32>) -> Result<LaunchInfo> {
+        if let Some(wait) = self.slow_check {
+            std::thread::sleep(wait);
+        }
         let launches = self.destinations.lock().unwrap();
         if self.new_tab.is_some() {
             return Ok(LaunchInfo {
@@ -3572,4 +3586,48 @@ async fn a_short_count_nudges_once_and_never_fails_a_task_that_sent_input() {
         .unwrap();
     assert_eq!((lab.clicks(), &v["verified"]), (1, &Value::Bool(false)));
     assert_eq!(lab.screens().len(), 3);
+}
+
+#[tokio::test]
+async fn an_unfinished_private_check_is_retried_and_never_read_around() {
+    for (failures, passes) in [(2, true), (usize::MAX, false)] {
+        let lab = Scenario::new(
+            Device {
+                unchecked_reads: AtomicUsize::new(failures),
+                ..Default::default()
+            },
+            vec![click("Refresh Metrics"), done()],
+            screen(),
+        );
+        lab.rt.select_mode(Mode::Yolo, false).unwrap();
+        let result = lab.run(GOAL).await;
+        if passes {
+            assert_eq!(result.unwrap()["verified"], true);
+            assert_eq!(lab.clicks(), 1);
+        } else {
+            // YOLO skips a private window and carries on. This ends the task.
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                reflexdesk::guard::UNCHECKED_WINDOW
+            );
+            assert_eq!(lab.clicks(), 0);
+            assert!(lab.screens().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_launch_check_as_slow_as_the_window_check_still_verifies() {
+    let lab = Scenario::new(
+        Device {
+            // Just over the two seconds the native window check may take.
+            slow_check: Some(Duration::from_millis(2100)),
+            ..Default::default()
+        },
+        vec![],
+        screen(),
+    );
+    let v = lab.run("Open YouTube").await.unwrap();
+    assert_eq!(v["verified"], true);
+    assert_eq!(lab.launches(), 1);
 }
