@@ -404,7 +404,10 @@ pub fn judge_with(
     // search entry. A model's self-reported risk estimate cannot.
     let scored = p.model == crate::decision::MODEL;
     let t = &action.target;
-    let local = normalized(&format!("{} {}", t.label, t.context));
+    // A borrowed name says less than the control's own value text, which was
+    // its name before.
+    let value = if t.borrowed { t.state.as_str() } else { "" };
+    let local = normalized(&format!("{} {} {value}", t.label, t.context));
     if p.external >= 0.35 {
         return Confirm("Model flagged an external or destructive effect".into());
     }

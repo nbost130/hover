@@ -199,6 +199,11 @@ static void checkRows(void) {
     NSArray *labels = [tree[@"targets"] valueForKey:@"label"];
     assert(labels.count == 240 && ![labels containsObject:@"Row"] && [tree[@"partial"] boolValue]);
 
+    // The value of a switch is its state, so it stays unnamed and can borrow.
+    tree = readTree(@[element(@"AXCheckBox", text, @{@"AXValue": @"enabled"})]);
+    assert([tree[@"targets"] count] == 0);
+    assert([[[tree[@"unnamed"] firstObject] objectForKey:@"state"] isEqual:@"enabled"]);
+    assert(([[tree[@"states"] valueForKey:@"text"] isEqual:@[ @"enabled" ]]));
     accessibilityGranted = false;
 }
 

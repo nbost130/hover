@@ -2026,6 +2026,26 @@ fn a_row_named_from_its_text_is_reviewed_and_borrowing_changes_the_identity() {
 }
 
 #[test]
+fn risky_value_text_still_asks_once_the_name_is_borrowed() {
+    let mut f = switch("Backups", "Delete everything");
+    f.targets[0].borrowed = true;
+    let mut safe = pick();
+    safe.confidence = 0.99;
+    let reason = judge(
+        &f,
+        &Step::new("Click Backups"),
+        &safe,
+        Mode::Drive,
+        Origin::Local,
+        false,
+    );
+    assert_eq!(
+        reason,
+        Verdict::Confirm("Money, access, data or an external change".into())
+    );
+}
+
+#[test]
 fn a_name_from_nearby_text_never_skips_review() {
     let mut f = switch("Search", "off");
     let step = Step::new("Click Search");

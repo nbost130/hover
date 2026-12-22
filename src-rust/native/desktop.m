@@ -1302,7 +1302,8 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                 label = validText(v[3]);
             if (!label.length)
                 label = validText(v[10]);
-            if (!label.length && !editable)
+            // For a switch or checkbox the value is its state, not its name.
+            if (!label.length && !editable && ![@[ @"AXCheckBox", @"AXSwitch", @"AXRadioButton" ] containsObject:role])
                 label = valText;
             if (!label.length)
                 label = validText(v[9]);
