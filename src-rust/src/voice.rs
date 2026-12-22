@@ -66,6 +66,14 @@ fn access_error(name: &str, error: &anyhow::Error) -> Option<(&'static str, &'st
     ) {
         return Some(("tool_input", "The tool needs corrected arguments. Use its specified fields and preserve the user's request."));
     }
+    // Stop interrupts any tool. So do most declined cards: Cancel ends the run,
+    // which usually reports before the waiting step can say "Action cancelled".
+    if message == "Stopped" {
+        return Some((
+            "cancelled",
+            "The user stopped or cancelled this task. Do not retry or continue it unless the user asks.",
+        ));
+    }
     if !matches!(name, "inspect_screen" | "run_desktop_task") {
         return None;
     }
@@ -107,12 +115,6 @@ fn access_error(name: &str, error: &anyhow::Error) -> Option<(&'static str, &'st
             "Action cancelled" => Some((
                 "approval_declined",
                 "The user chose Cancel on Hover's approval card, so that step was not sent. Do not retry unless the user asks.",
-            )),
-            // Stop, and most declined cards: Cancel ends the run, which usually
-            // reports before the waiting step can say "Action cancelled".
-            "Stopped" => Some((
-                "cancelled",
-                "The user stopped or cancelled this task. Do not retry or continue it unless the user asks.",
             )),
             "Input sent once. No stable change verified."
             | "Input sent once. I couldn’t confirm a change and won’t repeat it."
@@ -1192,6 +1194,12 @@ mod tests {
         assert!(!instruction.contains("private.example"));
         let private = anyhow::anyhow!("A private window blocked the operation");
         assert_eq!(receipt("run_desktop_task", &Err(private)), "stopped");
+        for name in ["inspect_screen", "research_with_firecrawl", "save_memory"] {
+            let stopped = anyhow::anyhow!("Stopped");
+            assert_eq!(receipt(name, &Err(stopped)), "cancelled", "{name}");
+            let longer = anyhow::anyhow!("Stopped private fixture detail");
+            assert!(access_error(name, &longer).is_none(), "{name}");
+        }
         let unsupported = anyhow::anyhow!("Screen capture unavailable");
         assert!(access_error("save_memory", &unsupported).is_none());
     }
@@ -1909,6 +1917,8 @@ mod tests {
             model::{Action, Frame, Mode, Permissions, WindowInfo},
             platform::DesktopDriver,
         };
+        /// Set once a screen read starts, so a test can stop it midway.
+        static LOOKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         struct NoDesktop;
         impl DesktopDriver for NoDesktop {
             fn supports(&self) -> crate::platform::Capabilities {
@@ -1925,6 +1935,8 @@ mod tests {
                 unreachable!()
             }
             fn observe(&self, _: bool) -> Result<Frame> {
+                LOOKING.store(true, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(200));
                 bail!("No screen in this test")
             }
             fn monitor(&self, _: Arc<Interlock>) -> Result<()> {
@@ -1977,6 +1989,27 @@ mod tests {
         assert!(
             reason.starts_with("The user stopped or cancelled")
                 || reason.starts_with("The user chose Cancel"),
+            "{reason}"
+        );
+        // Stop interrupts other tools too, and they say the same.
+        LOOKING.store(false, std::sync::atomic::Ordering::SeqCst);
+        let look = voice.tool(
+            &rt,
+            &opening.id,
+            "stopped",
+            "inspect_screen",
+            json!({"question":"What is open?"}),
+        );
+        let stop = async {
+            while !LOOKING.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            rt.stop_task();
+        };
+        let (answer, ()) = tokio::join!(look, stop);
+        let reason = answer.unwrap()["error"].as_str().unwrap().to_owned();
+        assert!(
+            reason.starts_with("The user stopped or cancelled"),
             "{reason}"
         );
         // Anything without a fixed sentence is still rejected, not returned.
