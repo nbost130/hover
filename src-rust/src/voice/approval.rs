@@ -27,20 +27,32 @@ pub(crate) fn available() -> bool {
     installation().is_some()
 }
 
-fn answer(text: &str) -> Option<bool> {
-    match text
-        .trim()
-        .trim_end_matches(['.', '!'])
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "hover approve" | "hover, approve" | "hover approved" | "hover, approved" => Some(true),
-        "hover cancel" | "hover, cancel" => Some(false),
-        _ => None,
+/// The microphone cannot tell the user from a video, a call or another person,
+/// so speech can only refuse a card. Approval takes a click.
+fn declines(text: &str) -> bool {
+    matches!(
+        text.trim()
+            .trim_end_matches(['.', '!'])
+            .to_ascii_lowercase()
+            .as_str(),
+        "no" | "stop"
+            | "hover no"
+            | "hover, no"
+            | "hover stop"
+            | "hover, stop"
+            | "hover cancel"
+            | "hover, cancel"
+    )
+}
+
+/// Act on one transcribed utterance for the card it was heard under.
+pub(crate) fn hear(rt: &Runtime, session: &str, nonce: &str, said: &str) {
+    if declines(said) && rt.voice_review(session).as_deref() == Some(nonce) {
+        let _ = rt.respond(nonce, false);
     }
 }
 
-async fn recognize(pcm: Vec<u8>) -> Option<bool> {
+async fn recognize(pcm: Vec<u8>) -> Option<String> {
     let (cli, model) = installation()?;
     // 16 kHz mono PCM16 WAV on stdin. No audio or transcript files.
     let size = pcm.len() as u32;
@@ -65,7 +77,7 @@ async fn recognize(pcm: Vec<u8>) -> Option<bool> {
     if !out.status.success() {
         return None;
     }
-    answer(std::str::from_utf8(&out.stdout).ok()?)
+    String::from_utf8(out.stdout).ok()
 }
 
 #[derive(Default)]
@@ -125,9 +137,9 @@ impl Capture {
                 _ = life.cancelled() => return,
                 result = tokio::time::timeout(Duration::from_secs(6), recognize(pcm)) => result,
             };
-            if let Ok(Some(allow)) = result {
-                if !life.is_cancelled() && rt.voice_review(&session).as_deref() == Some(&nonce) {
-                    let _ = rt.respond(&nonce, allow);
+            if let Ok(Some(said)) = result {
+                if !life.is_cancelled() {
+                    hear(&rt, &session, &nonce, &said);
                 }
             }
         }));
@@ -194,18 +206,20 @@ impl Utterance {
 mod tests {
     use super::*;
     #[test]
-    fn requires_a_complete_command() {
-        assert_eq!(answer("Hover, approve."), Some(true));
-        assert_eq!(answer("Hover cancel!"), Some(false));
+    fn only_a_complete_refusal_is_a_command() {
+        for text in ["Hover cancel!", "Hover, stop.", "No.", "Stop", " hover no "] {
+            assert!(declines(text), "{text}");
+        }
         for text in [
+            "Hover, approve.",
             "yes",
             "approve",
-            "don't hover approve",
-            "say Hover approve",
+            "no problem",
+            "don't stop",
+            "say Hover cancel",
             "Hover approve or cancel",
-            "Hover approve this",
         ] {
-            assert_eq!(answer(text), None);
+            assert!(!declines(text), "{text}");
         }
     }
 
@@ -231,16 +245,13 @@ mod tests {
     #[ignore = "requires local Whisper and synthetic mono 16k PCM fixtures"]
     async fn local_spoken_answers() {
         let dir = PathBuf::from(std::env::var_os("HOVER_SYNTHETIC_PCM").unwrap());
-        for (file, expected) in [
-            ("approve", Some(true)),
-            ("cancel", Some(false)),
-            ("negative", None),
-        ] {
+        for (file, expected) in [("approve", false), ("cancel", true), ("negative", false)] {
             let mut pcm = std::fs::read(dir.join(file)).unwrap();
             pcm.extend(vec![0; 32000]);
             let mut audio = Utterance::default();
             let segment = pcm.chunks(640).find_map(|frame| audio.push(frame)).unwrap();
-            assert_eq!(recognize(segment).await, expected, "{file}");
+            let said = recognize(segment).await.unwrap();
+            assert_eq!(declines(&said), expected, "{file}: {said}");
         }
     }
 }

@@ -3034,7 +3034,7 @@ impl Run<'_> {
             .and_then(|c| c.lock().unwrap().gemini_session.clone())
             .filter(|_| crate::voice::approval::available());
         let reason = if voice_session.is_some() {
-            "Check the text. Say “Hover approve” or “Hover cancel”.".to_owned()
+            format!("{reason} Approve with a click, or say “Hover cancel”.")
         } else {
             reason.to_owned()
         };
@@ -4192,6 +4192,43 @@ mod asset_tests {
         assert!(!second.cleared.score);
         run.known(&mut first);
         assert!(!first.cleared.score);
+    }
+    #[tokio::test]
+    async fn a_spoken_yes_approves_no_card_and_a_spoken_no_declines() {
+        let temp = tempfile::tempdir().unwrap();
+        let rt = Runtime::new(
+            temp.path().into(),
+            Arc::new(platform::Native),
+            Keys::default(),
+            Prefs::default(),
+            Arc::new(Network),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+        let run = rt.reader(None).unwrap();
+        let card = Review {
+            nonce: "card".into(),
+            req_id: run.id.clone(),
+            label: "Keep reading?".into(),
+            context: "sample".into(),
+            reason: "check".into(),
+            details: String::new(),
+            probability: 0.,
+            rect: Rect::default(),
+            expires: review_expiry(),
+        };
+        // Offered to the call directly, so the test needs no local Whisper.
+        let (result, ()) = tokio::join!(run.review_inner(card, Some("call".into())), async {
+            tokio::task::yield_now().await;
+            let hear = |said| crate::voice::approval::hear(&rt, "call", "card", said);
+            for said in ["Hover, approve.", "Hover approved", "yes"] {
+                hear(said);
+                assert!(rt.card().is_some(), "{said}");
+            }
+            hear("Stop.");
+            assert!(rt.card().is_none());
+        });
+        assert!(result.is_err());
     }
     #[tokio::test]
     async fn voice_answers_target_only_the_current_reading_card() {

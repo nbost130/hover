@@ -143,7 +143,7 @@ On macOS, you can interrupt Hover even in the middle of a voice call.
 
 **Before a sensitive action**, Safety mode gives you 45 seconds to approve or cancel. That includes sending, buying, deleting and changing access. YOLO mode skips the card for your own requests. Desktop actions from MCP clients still require approval, unless you opt in to [skipping routine client approvals in YOLO](INTEGRATIONS.md#skip-routine-approvals-in-yolo).
 
-During a **Gemini Live** call, a **Keep reading?** card can accept “Hover approve” or “Hover cancel” when it shows that hint. Hover uses local Whisper for the reply and pauses Gemini audio during the card. Anyone within earshot of the microphone could answer. Hover remembers the same approved passage in the same window for that call only. Action cards still require a click.
+Speech never approves a card. During a **Gemini Live** call, a **Keep reading?** card can be declined with “Hover cancel”, “Stop” or “No” when it shows that hint. Hover uses local Whisper for the reply and pauses Gemini audio during the card. Anyone within earshot of the microphone could decline it. Approving always takes a click. Hover remembers the same approved passage in the same window for that call only.
 
 <p align="center">
   <img src="docs/img/approval-card.png" width="420" alt="Sample transfer review showing the amount, reason, Cancel button and Approve once button.">
