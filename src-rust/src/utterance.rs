@@ -9,6 +9,8 @@ static LEAD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)^(?:(?:okay|ok|great|alright|all right|cool|nice|perfect|awesome|thanks|thank you|",
         r"now|so|and|well|hey|yo|um+|uh+|er+|yeah|yes|yep|sure|hover|please|kindly|",
+        r"that was (?:great|perfect|awesome|nice|good)|that worked(?: (?:great|fine|well))?|it worked|that did it|(?:nice|good|great) (?:work|job)|well done|",
+        r"would you mind|do you mind|would you please|",
         r"can you|could you|would you|will you|i want you to|i need you to|i'd like you to|",
         r"i would like you to|go ahead and|let's|just|then|never ?mind)\b[\s,.!]*)+"
     ))

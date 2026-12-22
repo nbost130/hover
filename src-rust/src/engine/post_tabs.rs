@@ -128,7 +128,7 @@ pub(super) struct CloseRequest {
 
 pub(super) fn close_request(goal: &str) -> Option<CloseRequest> {
     static EXPLICIT: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"^close (?:all (?:of )?)?(?:the |those |these )?tabs (?:that )?(?:you|hover|it) (?:just |recently )?opened(?: (?:just now|earlier))?$").unwrap()
+        regex::Regex::new(r"^(?:(?:i['’]m done with those,? )?you can )?close (?:all (?:of )?)?(?:the |those |these )?tabs (?:that )?(?:you|hover|it) (?:just |recently )?opened(?: (?:just now|earlier))?$").unwrap()
     });
     static RECENT: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
@@ -245,9 +245,9 @@ pub(super) fn unresolved_tab_follow_up(goal: &str) -> bool {
 pub(super) fn requested(goal: &str) -> Option<Request> {
     static REQUEST: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
-            r"(?i)^open(?:\s+up)?\s+(?:(?P<bulk>each|every|all(?:\s+of)?)\s+)?(?:(?:the|these|those)\s+)?",
-            r"(?:first\s+(?P<count>[0-9]{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\s+)?",
-            r"(?:visible\s+)?(?P<unpinned>(?:non[\s-]+pinned|unpinned)\s+)?(?:(?P<site>skool|reddit|hacker\s+news|linkedin|substack|medium)\s+(?:community\s+)?)?(?P<scope>top\s+(?:headlines?|stories|results?|posts?|links?)|headlines?|posts?|articles?|stories|links?|results?|videos?|repos?|repositories|threads?|items?|products?|listings?|entries)\b(?P<tail>.*)$"
+            r"(?i)^open(?:\s+up)?\s+(?:(?P<bulk>each(?:\s+of)?|every|all(?:\s+of)?)\s+)?(?:(?:the|these|those)\s+)?",
+            r"(?:(?:first|top)\s+(?P<count>[0-9]{1,2}|one|two|three|four|five|six|seven|eight|nine|ten)\s+)?",
+            r"(?:visible\s+)?(?P<unpinned>(?:non[\s-]+pinned|unpinned)\s+)?(?:(?P<site>skool|reddit|hacker\s+news|linkedin|substack|medium)\s+(?:community\s+)?)?(?P<scope>top\s+(?:headlines?|stories|results?|posts?|links?)|headlines?|posts?|articles?|stories|links?|(?:search\s+)?results?|videos?|repos?|repositories|threads?|items?|products?|listings?|entries)\b(?P<tail>.*)$"
         ))
         .unwrap()
     });
@@ -1294,4 +1294,24 @@ mod tests {
             assert!(requested(goal).is_none(), "{goal}");
         }
     }
+}
+
+#[test]
+fn conversational_tabs_preserve_intent_count_and_destination() {
+    for text in [
+        "how do I close all the tabs you opened?",
+        "I said don’t close the tabs you opened",
+        "never close the tabs you opened",
+    ] {
+        assert!(close_request(text).is_none(), "{text}");
+    }
+    assert!(close_request(
+        "okay i'm done with those, you can close all the tabs you opened for me"
+    )
+    .is_some());
+    assert!(requested("Open the top four search results in new tabs")
+        .is_some_and(|r| r.limit == Some(4) && r.destination == Destination::Tab));
+    assert!(requested("Open each of these links in new windows")
+        .is_some_and(|r| r.destination == Destination::Window));
+    assert!(requested("open the first 2 recipes and put them all in new windows").is_none());
 }

@@ -11,6 +11,7 @@ pub(super) fn grok_prompt(goal: &str, voice: bool) -> Option<String> {
             r"(?ix)^(?:",
             r"(?:ask|tell)\ (?:the\ )?grok(?:\ (?:tab|on\ x))?\ (?:(?:to|for)\ )?",
             r"|use\ grok(?:\ on\ x)?\ to\ ",
+            r"|hand\ (?:this|that|it)(?:\ one)?\ (?:(?:over|off)\ )?to\ grok(?:\ (?:tab|on\ x))?\ ",
             r")(?<prompt>.+)$"
         ))
         .unwrap()

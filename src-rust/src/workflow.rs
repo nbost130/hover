@@ -108,23 +108,62 @@ pub(crate) fn hint(text: &str, redactor: &Redactor, limit: usize) -> String {
 }
 
 pub(crate) fn trigger(text: &str, redactor: &Redactor) -> String {
-    let verb = action_word(text);
-    if matches!(verb.as_str(), "type" | "enter" | "write" | "paste") {
-        let lower = text.to_ascii_lowercase();
-        if let Some((index, prefix)) = [" into ", " in "]
-            .into_iter()
-            .filter_map(|prefix| lower.rfind(prefix).map(|index| (index, prefix)))
-            .max_by_key(|(index, _)| *index)
-        {
-            return hint(
-                &format!("{verb}{prefix}{}", &text[index + prefix.len()..]),
-                redactor,
-                200,
-            );
-        }
-        return format!("{verb} current input");
+    // Dictated words are private, so nothing after a typing verb is kept
+    // except a destination this can recognize as one.
+    static TYPING: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:type|enter|write|paste)\s+").unwrap());
+    static LAST: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)^(?:.*\s)?(into|in)\s+(.+)$").unwrap());
+    static FIRST: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)^(into|in)\s+([^:,]+)[:,]\s").unwrap());
+    let Some(input) = TYPING.find(text) else {
+        return hint(text, redactor, 200);
+    };
+    let before = navigation::without_prefix(&text[..input.end()]);
+    let before = before.trim_end();
+    let prefix = if before.contains(char::is_whitespace) {
+        hint(before, redactor, 160)
+    } else {
+        before.to_ascii_lowercase()
+    };
+    let rest = text[input.end()..]
+        .trim_end()
+        .trim_end_matches(['.', '!', '?']);
+    let target = [&*LAST, &*FIRST]
+        .into_iter()
+        .filter_map(|pattern| pattern.captures(rest))
+        .find(|found| is_destination(&found[2]))
+        .map(|found| {
+            format!(
+                "{} {}",
+                found[1].to_ascii_lowercase(),
+                hint(&found[2], redactor, 80)
+            )
+        })
+        .unwrap_or_else(|| "current input".into());
+    format!("{prefix} {target}")
+}
+
+/// An app, a known site or a plainly named place to type. Anything else after
+/// "in" may be part of what was dictated.
+fn is_destination(phrase: &str) -> bool {
+    static PLACE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"^(?:(?:the|my|this) )?(?:",
+            r"(?:project|search|message|subject|title|address|name|email|description|text|comment|reply|chat|body) (?:field|box|bar)",
+            r"|chat|document|doc|note|email|message|terminal|editor|composer|spreadsheet|form",
+            r"|gmail|google (?:docs|sheets|calendar|drive)|youtube|linkedin|reddit|github)$"
+        ))
+        .unwrap()
+    });
+    let lower = phrase.trim().to_lowercase();
+    let lower = lower.strip_suffix(" please").unwrap_or(&lower);
+    if PLACE.is_match(lower) {
+        return true;
     }
-    hint(text, redactor, 200)
+    let app = lower.strip_prefix("the ").unwrap_or(lower);
+    let app = app.strip_suffix(" app").unwrap_or(app);
+    navigation::installed_application(app).is_some()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -184,8 +223,18 @@ fn a_spoken_leadin_preserves_the_workflow_name() {
         "Show me my workflows",
         "list saved workflows please",
         "which are my saved work flows?",
+        "Which workflows do I have saved?",
+        "can you show me the routines you've got saved so far",
     ] {
         assert_eq!(command(said), Some(Command::List), "{said}");
+    }
+    // A whole sentence around saving, and "routine" as another word for workflow.
+    for said in [
+        "that worked great so uh save that as a workflow so we can do it again next week",
+        "Save what you just did as a workflow called Weekly Report.",
+        "Turn those steps into a routine I can reuse.",
+    ] {
+        assert!(matches!(command(said), Some(Command::Save(_))), "{said}");
     }
     // A refusal, a question about the feature and an ordinary memory are not commands.
     for said in [
@@ -207,17 +256,19 @@ fn command_text<'a>(goal: &'a str, whole: &'a str) -> Option<Command<'a>> {
     static SAVE: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
             r"(?i)^(?:remember how you did (?:that|this|it|the last one)",
-            r"|(?:save|remember|store|keep) (?:(?:that|this|it|the last one) )?(?:as )?",
-            r"(?:a |the |my )?(?:last )?work ?flow)",
-            r"(?:,?\s+(?:as|named|called|and (?:call|name) it|call it|name it)\s+(?P<name>.+))?$"
+            r"|(?:save|remember|store|keep) (?:(?:that|this|it|the last one|what you (?:just )?did) )?(?:as )?",
+            r"(?:a |the |my )?(?:last )?work ?flow",
+            r"|turn (?:those|these|that|this|the) steps into (?:a |an |the )?(?:routine|work ?flow)(?: that i can reuse| i can reuse)?)",
+            r"(?:,?\s+(?:as|named|called|and (?:call|name) it|call it|name it)\s+(?P<name>.+))?",
+            r"(?:\s+so (?:we|i) can (?:do it again|reuse it)(?: next week)?)?$"
         ))
         .unwrap()
     });
     static LIST: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(concat!(
-            r"(?i)^(?:(?:list|show|tell me|what are|which are)(?: me)? (?:all )?(?:of )?",
-            r"(?:my |the |your )?(?:saved )?work ?flows(?: (?:do )?(?:i|you) have(?: saved)?)?",
-            r"|what (?:saved )?work ?flows (?:do (?:i|you) have(?: saved)?|are saved|have i saved))$"
+            r"(?i)^(?:(?:list|show|tell me|what are|which are|give me)(?: me)? (?:all )?(?:of )?",
+            r"(?:my |the |your )?(?:saved )?(?:work ?flows|routines?)(?: (?:do )?(?:i|you) have(?: saved)?| (?:you|i)(?:'ve got|'ve| have got| have| got)?(?: saved)?(?: so far)?| are saved| that (?:i|you) (?:have )?saved)?",
+            r"|(?:what|which) (?:saved )?(?:work ?flows|routines?) (?:do (?:i|you) have(?: saved)?|are saved|have i saved))$"
         ))
         .unwrap()
     });
@@ -465,6 +516,35 @@ mod tests {
         let second = trigger("Type Purple Lake into the project field", &redactor);
         assert_eq!(first, second);
         assert_eq!(first, "type into the project field");
+        // Dictated words are never part of the name, even when they hold "in".
+        for (said, kept) in [
+            ("Type John is in rehab", "type current input"),
+            (
+                "Open Notes and type private words",
+                "Open Notes and type current input",
+            ),
+            (
+                "Please write the quarterly numbers into the search box.",
+                "write into the search box",
+            ),
+            // The destination stays, so saved typing workflows still match.
+            ("Type the layoffs are in May in Slack", "type in Slack"),
+            ("Type in Slack: the numbers are bad", "type in Slack"),
+            (
+                "Can you type hello in the Notes app",
+                "type in the Notes app",
+            ),
+            ("In Slack, type hello there", "In Slack, type current input"),
+        ] {
+            assert_eq!(trigger(said, &redactor), kept, "{said}");
+        }
+        let saved = Workflow {
+            name: "type in Slack".into(),
+            request: "type in Slack".into(),
+            steps: Vec::new(),
+            follow_up: Vec::new(),
+        };
+        assert!(matched(&trigger("Type see you soon in Slack", &redactor), &[saved]).is_some());
         assert_eq!(
             trigger("Open https://sample.example/private?name=Draft", &redactor),
             "Open [current input]"

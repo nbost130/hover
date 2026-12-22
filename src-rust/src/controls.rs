@@ -66,10 +66,15 @@ pub fn system_canonical(input: &str) -> Option<String> {
         vec![
             rule(r"^mute(?: (?:the |my )?(?:volume|sound|audio|mac|computer|speakers?))?$".into(), "mute"),
             rule(r"^unmute(?: (?:the |my )?(?:volume|sound|audio|mac|computer|speakers?))?$".into(), "unmute"),
-            rule(format!(r"^(?:(?:turn|crank|bring) {SOUND} up|(?:turn|crank) up {SOUND}|(?:raise|increase) {SOUND}|volume up|louder|make it louder){BIT}$"), "volume up"),
-            rule(format!(r"^(?:(?:turn|bring) {SOUND} down|turn down {SOUND}|(?:lower|decrease|reduce) {SOUND}|volume down|quieter|make it quieter){BIT}$"), "volume down"),
+            rule(format!(r"^(?:(?:turn|crank|bring|bump|push) {SOUND} up|(?:turn|crank|bump|push) up {SOUND}|(?:raise|increase) {SOUND}|volume up|louder|make it louder){BIT}$"), "volume up"),
+            rule(format!(r"^(?:(?:turn|bring|take) {SOUND} down|turn down {SOUND}|(?:lower|decrease|reduce) {SOUND}|volume down|quieter|make it quieter){BIT}$"), "volume down"),
             rule(r"^(?:dark mode(?: on)?|(?:enable|turn on|switch to|use|go to) (?:the )?dark mode)$".into(), "dark mode on"),
             rule(r"^(?:light mode(?: on)?|dark mode off|(?:disable|turn off) (?:the )?dark mode|(?:enable|turn on|switch to|use|go to) (?:the )?light mode)$".into(), "dark mode off"),
+            rule(format!(r"^i can barely hear this,? (?:can|could) you (?:bump|turn) {SOUND} up{BIT}$"), "volume up"),
+            rule(format!(r"^(?:way )?too loud,? turn it down{BIT}$"), "volume down"),
+            rule(format!(r"^(?:you can )?turn {SOUND} (?:back )?on(?: now i don['’]t need it muted anymore)?$"), "unmute"),
+            rule(r"^(?:switch|switching|go|going) back to light (?:mode|theme)(?: please it['’]s too dark(?: for me)?)?$".into(),"dark mode off"),
+            rule(r"^(?:switch|switching|go|going) back to dark (?:mode|theme)$".into(),"dark mode on"),
             rule(r"^toggle (?:the )?(?:dark mode|appearance)$".into(), "toggle dark mode"),
         ]
     });
@@ -194,7 +199,14 @@ pub(crate) fn command(input: &str) -> &str {
         .trim_end();
     let line = LEAD.find(raw).map_or(raw, |m| &raw[m.end()..]);
     if line.get(..3).is_some_and(|w| w.eq_ignore_ascii_case("go "))
-        && !line[3..].to_ascii_lowercase().starts_with("to ")
+        && !matches!(
+            line[3..]
+                .split_whitespace()
+                .next()
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("to" | "back" | "forward")
+        )
     {
         line[3..].trim_start()
     } else {
@@ -342,7 +354,7 @@ impl Control {
         // "Cool the image down a touch", "warm it up a little".
         static VERB: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
-            r"^(warm|cool|brighten|darken) (?:that|it|(?:this|that|the) (?:image|photo|picture|shot|thumbnail|poster|infographic|colou?rs))(?: (?:up|down))?(?: (?:a (?:little |tiny )?bit|a little|slightly|a touch))?$"
+            r"^(?:this (?:picture|image|photo)(?:['’]s| is) too (?:dark|bright),? (?:can|could) you )?(warm|cool|brighten|darken) (?:that|it|(?:this|that|the) (?:image|photo|picture|shot|thumbnail|poster|infographic|colou?rs))(?: (?:up|down))?(?: (?:a (?:little |tiny )?bit|a little|slightly|a touch))?$"
         ).unwrap()
         });
         let verb_form = VERB
@@ -504,6 +516,10 @@ mod procedure_tests {
     fn fast_path_system_and_shortcut_procedures_match_natural_commands() {
         for cmd in [
             "please mute",
+            "I can barely hear this, can you bump the sound up a little?",
+            "Way too loud, turn it down.",
+            "okay you can turn the sound back on now i don't need it muted anymore",
+            "would you mind switching back to light mode please it's too dark for me",
             "turn up the volume",
             "set volume to 45%",
             "switch to dark mode",
@@ -524,7 +540,31 @@ mod procedure_tests {
                 ..
             })
         ));
+        for (request, expected) in [("go back", "back"), ("please go forward", "forward")] {
+            assert!(
+                matches!(direct_shortcut(request),
+                    Some(DirectShortcut::Key { key, browser_only: true, .. }) if key == expected),
+                "{request}"
+            );
+        }
+        assert_eq!(
+            system_canonical("go back to light mode").as_deref(),
+            Some("dark mode off")
+        );
         assert!(direct_shortcut("delete all files").is_none());
+        for cmd in [
+            "I said don't unmute",
+            "how do I turn the volume up on my phone",
+            "don't turn the volume down",
+            "can you turn down the volume on just this you tube video not the whole computer",
+        ] {
+            assert!(!system_command(cmd), "{cmd}");
+        }
+        assert!(Control::from_request("don't brighten this picture").is_none());
+        assert!(matches!(
+            Control::from_request("this picture's too dark, can you brighten it up a bit?"),
+            Some(Control::ColorGrade { delta: 14, .. })
+        ));
     }
 
     #[test]

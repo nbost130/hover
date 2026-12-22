@@ -270,6 +270,12 @@ fn parse_window_procedure(input: &str) -> Option<WindowProcedure> {
         let app = navigation::installed_application(rest.trim())?;
         return Some(WindowProcedure::Hide(app));
     }
+    static MAXIMIZE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:(?:maximize|expand) (?:this |the |my )?window|(?:make|get) (?:this |the |my )?window (?:as big as (?:it (?:goes|gets|can get)|possible)(?:,? like fill the whole screen)?|fill (?:the )?(?:whole |entire )?(?:screen|display)))$").unwrap()
+    });
+    if MAXIMIZE.is_match(crate::utterance::tail(&q)) {
+        return Some(WindowProcedure::Tile("maximize", None));
+    }
     // "Snap this window to the left", "put the window on the right side".
     static SIDE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^(?:tile|snap|dock|put|move) (?:this |the |my )?(?:window )?(?:to |on |onto )?(?:the )?(left|right)(?: (?:half|side))?(?: of (?:the |my )?(?:screen|display))?$").unwrap()
