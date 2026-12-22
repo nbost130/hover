@@ -1195,27 +1195,36 @@ static double rectIoU(CGRect a, CGRect b) {
 }
 // No public API maps an Accessibility window to its window server id.
 extern AXError _AXUIElementGetWindow(AXUIElementRef element, CGWindowID *window);
-// The Accessibility window behind one on-screen window: by id, else by bounds.
-// Equal bounds that no id tells apart resolve to the front-most: the focused
-// window, then the main one, then the app's own list. Standard windows first.
-static id windowForID(AXUIElementRef app, uint32_t wid, CGRect bounds) {
-    NSMutableArray *candidates = [NSMutableArray new];
+// The app's windows front-most first: the focused window, then the main one,
+// then the app's own list.
+static NSArray *appWindows(AXUIElementRef app) {
+    NSMutableArray *windows = [NSMutableArray new];
     for (NSString *key in @[ @"AXFocusedWindow", @"AXMainWindow" ]) {
         id window = attribute(app, key);
-        if (window) [candidates addObject:window];
+        if (window && ![windows containsObject:window]) [windows addObject:window];
     }
     id list = attribute(app, @"AXWindows");
-    if ([list isKindOfClass:NSArray.class]) [candidates addObjectsFromArray:list];
-    id standard = nil, other = nil;
-    for (id candidate in candidates) {
+    if ([list isKindOfClass:NSArray.class])
+        for (id window in (NSArray *)list)
+            if (![windows containsObject:window]) [windows addObject:window];
+    return windows;
+}
+// The Accessibility windows that can be one on-screen window: the one with that
+// id, else every one with those bounds. Standard windows first, each group
+// front-most first.
+static NSArray *windowsForID(AXUIElementRef app, uint32_t wid, CGRect bounds) {
+    NSMutableArray *standard = [NSMutableArray new], *other = [NSMutableArray new];
+    for (id candidate in appWindows(app)) {
         AXUIElementRef element = (__bridge AXUIElementRef)candidate;
         CGWindowID found = 0;
-        if (_AXUIElementGetWindow(element, &found) == kAXErrorSuccess && found == wid) return candidate;
+        if (_AXUIElementGetWindow(element, &found) == kAXErrorSuccess && found == wid) return @[ candidate ];
         if (CGRectIsEmpty(bounds) || !closeRects(axBounds(element), bounds)) continue;
-        if ([attribute(element, @"AXSubrole") isEqual:@"AXStandardWindow"]) standard = standard ?: candidate;
-        else other = other ?: candidate;
+        [[attribute(element, @"AXSubrole") isEqual:@"AXStandardWindow"] ? standard : other addObject:candidate];
     }
-    return standard ?: other;
+    return [standard arrayByAddingObjectsFromArray:other];
+}
+static id windowForID(AXUIElementRef app, uint32_t wid, CGRect bounds) {
+    return windowsForID(app, wid, bounds).firstObject;
 }
 // The Rust caller has already identified a browser. A window that cannot be
 // found must not be replaced with another window of the same process.
@@ -1226,8 +1235,13 @@ bool rd_window_private(int pid, uint32_t wid, double x, double y, double w, doub
         AXUIElementRef app = AXUIElementCreateApplication(pid);
         // A browser that misses this is refused, so allow it some time.
         AXUIElementSetMessagingTimeout(app, 0.25);
-        id win = windowForID(app, wid, CGRectMake(x, y, w, h));
-        bool blocked = browserWindowIsPrivate((__bridge AXUIElementRef)win);
+        NSArray *windows = windowsForID(app, wid, CGRectMake(x, y, w, h));
+        // Which of several twins gets captured is unknown, so each must pass.
+        bool blocked = !windows.count;
+        for (id window in windows) {
+            if (blocked) break;
+            blocked = browserWindowIsPrivate((__bridge AXUIElementRef)window);
+        }
         CFRelease(app);
         return blocked;
     }

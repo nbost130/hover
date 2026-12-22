@@ -143,10 +143,13 @@ static void checkAskedWindow(void) {
     CHECK(isPrivate(9, CGRectMake(900, 100, 400, 300)));
     fixtureApp = @{};
     CHECK(isPrivate(1, place));
-    // Twins that report no id: the front-most one answers.
+    // Twins that report no id: any one of them may be captured.
     NSDictionary *front = ordinary(0), *back = incognito(0);
-    use(front, @[front, back]);
+    NSDictionary *second = window(0, place, @"AXStandardWindow", buttons(30));
+    use(front, @[front, second]);
     CHECK(!isPrivate(7, place));
+    use(front, @[front, second, back]);
+    CHECK(isPrivate(7, place));
     use(back, @[back, front]);
     CHECK(isPrivate(7, place));
     NSDictionary *dialog = window(0, place, @"AXDialog", buttons(3));
