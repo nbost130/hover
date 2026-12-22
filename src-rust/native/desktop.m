@@ -1209,16 +1209,22 @@ static NSArray *appWindows(AXUIElementRef app) {
             if (![windows containsObject:window]) [windows addObject:window];
     return windows;
 }
+// 0 when the app will not say which window this is.
+static CGWindowID knownWindowID(AXUIElementRef element) {
+    CGWindowID found = 0;
+    return _AXUIElementGetWindow(element, &found) == kAXErrorSuccess ? found : 0;
+}
 // The Accessibility windows that can be one on-screen window: the one with that
-// id, else every one with those bounds. Standard windows first, each group
-// front-most first.
+// id, else every one with those bounds whose id is unknown. A window with
+// another id is another window. Standard windows first, each group front-most
+// first.
 static NSArray *windowsForID(AXUIElementRef app, uint32_t wid, CGRect bounds) {
     NSMutableArray *standard = [NSMutableArray new], *other = [NSMutableArray new];
     for (id candidate in appWindows(app)) {
         AXUIElementRef element = (__bridge AXUIElementRef)candidate;
-        CGWindowID found = 0;
-        if (_AXUIElementGetWindow(element, &found) == kAXErrorSuccess && found == wid) return @[ candidate ];
-        if (CGRectIsEmpty(bounds) || !closeRects(axBounds(element), bounds)) continue;
+        CGWindowID found = knownWindowID(element);
+        if (found && found == wid) return @[ candidate ];
+        if (found || CGRectIsEmpty(bounds) || !closeRects(axBounds(element), bounds)) continue;
         [[attribute(element, @"AXSubrole") isEqual:@"AXStandardWindow"] ? standard : other addObject:candidate];
     }
     return [standard arrayByAddingObjectsFromArray:other];

@@ -152,6 +152,13 @@ static void checkAskedWindow(void) {
     CHECK(isPrivate(7, place));
     use(back, @[back, front]);
     CHECK(isPrivate(7, place));
+    // Another known id is another window, even alone at those bounds.
+    use(plain, @[plain]);
+    CHECK(isPrivate(2, place));
+    use(plain, @[plain, back]);
+    CHECK(isPrivate(2, place));
+    use(plain, @[plain, front]);
+    CHECK(!isPrivate(2, place));
     NSDictionary *dialog = window(0, place, @"AXDialog", buttons(3));
     use(dialog, @[dialog]);
     CHECK(!isPrivate(7, place));
@@ -173,6 +180,10 @@ static void checkWindowAction(void) {
     CHECK(written == asked);
     written = nil;
     CHECK(!rd_window_action(1234, 3, 5, 0));
+    CHECK(!written);
+    // The asked window is missing from the app's list: its neighbour stays put.
+    use(focused, @[focused]);
+    CHECK(!rd_window_action(1234, 2, 5, 0));
     CHECK(!written);
 }
 
