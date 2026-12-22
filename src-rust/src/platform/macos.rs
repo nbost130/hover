@@ -1166,11 +1166,16 @@ impl DesktopDriver for Native {
                 key(code, cmd, &[])?;
             }
             Gesture::Type { text, submit } => {
-                let page = page_address(win);
-                // Reading the address takes time. Check the point again.
-                check_hit(win, x, y)?;
+                // The Grok composer checks its own address.
+                let grok = action.target.role == "GrokComposer";
+                let mut page = String::new();
+                if !grok {
+                    page = page_address(win);
+                    // Reading the address takes time. Check the point again.
+                    check_hit(win, x, y)?;
+                }
                 click(1)?;
-                if action.target.role == "GrokComposer" {
+                if grok {
                     thread::sleep(Duration::from_millis(25));
                     let current = top()?;
                     ensure!(

@@ -198,6 +198,26 @@ static void checkTypingFocus(void) {
     atomic_store(&listening, false);
 }
 
+static NSString *pageAddress(void) {
+    char *raw = rd_page_address(fixtureFrontPid, 7);
+    NSArray *result = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:raw length:strlen(raw)]
+                                                      options:0 error:nil];
+    rd_free(raw);
+    return result.firstObject;
+}
+
+// Only the focused window is read, so the lookup cannot run on through every window.
+static void checkPageAddress(void) {
+    CGRect place = CGRectMake(0, 0, 800, 600);
+    fixtureWindowList = @[listed(7, place)];
+    NSDictionary *approved = element(@"AXWindow", place, @{@"AXDocument": @"https://example.test/a"});
+    fixtureApplication = @{@"AXFocusedWindow": approved, @"AXWindows": @[approved]};
+    assert([pageAddress() isEqual:@"https://example.test/a"]);
+    NSDictionary *other = element(@"AXWindow", CGRectMake(900, 0, 400, 300), nil);
+    fixtureApplication = @{@"AXFocusedWindow": other, @"AXWindows": @[approved]};
+    assert([pageAddress() isEqual:@""]);
+}
+
 int main(void) {
     @autoreleasepool {
         checkWindows();
@@ -225,6 +245,7 @@ int main(void) {
         assert(!requiresSystemHitTest(23, display, display, @"other", ncPath));
         assert(!requiresSystemHitTest(22, display, display, nc, ncPath));
         checkTypingFocus();
+        checkPageAddress();
         rd_listen(pauseTask);
         assert(!created && !rd_drive_ready() && !(rd_permissions() & 22));
         inputGranted = failCreate = true;

@@ -451,6 +451,8 @@ static NSString *documentAddress(AXUIElementRef window) {
     CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
     for (NSUInteger pos = 0; pos < queue.count && pos < 320 && CFAbsoluteTimeGetCurrent() - start < .20; pos++) {
         AXUIElementRef element = (__bridge AXUIElementRef)queue[pos];
+        // A timeout on the application does not cover its elements.
+        AXUIElementSetMessagingTimeout(element, .1);
         NSArray *arr = browserAttributes(element);
         if (arr.count < 3) continue;
         NSString *role = validText(arr[0]);
@@ -1949,16 +1951,14 @@ char *rd_page_address(int pid, unsigned int wid) {
         CGRect place = openWindow(pid, wid);
         AXUIElementRef app = AXUIElementCreateApplication(pid);
         AXUIElementSetMessagingTimeout(app, 0.1);
+        // Only the focused window is read. Searching the others has no time limit,
+        // and typing needs the approved window focused anyway.
         id window = attribute(app, @"AXFocusedWindow");
-        if (!window || !closeRects(axBounds((__bridge AXUIElementRef)window), place)) {
-            window = nil;
-            for (id other in (NSArray *)attribute(app, @"AXWindows"))
-                if (closeRects(axBounds((__bridge AXUIElementRef)other), place)) {
-                    window = other;
-                    break;
-                }
-        }
         CFRelease(app);
+        if (window)
+            AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)window, 0.1);
+        if (window && !closeRects(axBounds((__bridge AXUIElementRef)window), place))
+            window = nil;
         NSString *address = window ? documentAddress((__bridge AXUIElementRef)window) : nil;
         return encoded(@[ address ?: @"" ]);
     }
