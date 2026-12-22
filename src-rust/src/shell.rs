@@ -425,10 +425,14 @@ impl ShownCard {
         window();
     }
     /// A `dismiss` for one card leaves a newer card up. One without a nonce,
-    /// from an ending run, hides whatever is there, as Stop does. That path
-    /// takes no lock because Stop can arrive on the main thread.
+    /// from an ending run, hides whatever is there, as Stop does, and forgets
+    /// the card. That path never waits for the lock because Stop can arrive on
+    /// the main thread.
     fn dismiss(&self, nonce: Option<&str>, window: impl FnOnce()) {
         let Some(nonce) = nonce else {
+            if let Ok(mut shown) = self.0.try_lock() {
+                shown.clear();
+            }
             return window();
         };
         let shown = self.0.lock().unwrap();
@@ -2276,6 +2280,7 @@ mod profile_tests {
         assert!(!hides(Some("first")), "the newer card was hidden");
         assert!(hides(Some("second")));
         assert!(hides(None), "Stop hides any card");
+        assert!(!hides(Some("second")), "a stopped card can still hide");
     }
 
     #[test]
