@@ -130,14 +130,15 @@ fn has_followup(goal: &str) -> bool {
         .any(|word| q.contains(word))
 }
 /// A line break typed into another app can submit a form or send a message
-/// early, so planned text with breaks is typed as one line.
+/// early, so planned text with breaks is typed as one line. Tabs and other
+/// control characters stay, for `Step::valid` to reject.
 fn one_line(text: String) -> String {
-    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    let breaks = |c: char| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}');
     if !text.contains(breaks) {
         return text;
     }
     text.split(breaks)
-        .map(str::trim)
+        .map(|line| line.trim_matches(' '))
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join(" ")

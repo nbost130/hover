@@ -2624,6 +2624,38 @@ async fn planned_text_with_line_breaks_is_reviewed_and_typed_as_one_line() {
 }
 
 #[tokio::test]
+async fn planned_text_with_a_tab_or_other_control_character_is_still_rejected() {
+    for text in ["keep\tspacing", "first\t\nsecond", "form\u{c}feed\nhere"] {
+        let lab = Scenario::new(
+            Device {
+                textedit: true,
+                ..Default::default()
+            },
+            vec![
+                AgentMove::Type {
+                    goal: "Add the greeting".into(),
+                    target: Some("el_001".into()),
+                    text: text.into(),
+                    submit: false,
+                    reason: String::new(),
+                },
+                done(),
+            ],
+            screen(),
+        );
+        let job = lab.start("Add a greeting to this note", Origin::Local);
+        let error = tokio::time::timeout(Duration::from_secs(10), job)
+            .await
+            .unwrap_or_else(|_| panic!("{text:?} reached review"))
+            .unwrap()
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "Only plain text is accepted", "{text:?}");
+        assert!(!lab.d.typed.load(SeqCst));
+    }
+}
+
+#[tokio::test]
 async fn textedit_literal_insertion() {
     for goal in [
         "Type hello from Hover",
