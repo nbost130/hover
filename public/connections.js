@@ -193,7 +193,7 @@ export function connections({ send, save, refresh, current, notify, protect }) {
     $('#gemini-mode').textContent =
       voice === 'duplex'
         ? 'Audio only. Google bills connected time, even on mute. End the call to stop billing.'
-        : 'Press Space to interrupt a reply. Your mic pauses during playback to prevent echo.'
+        : 'Speak to interrupt a reply, or press Space in Hover. Use headphones if you hear echo.'
     $('#text-hint').hidden = voice !== 'text'
     $('#mic').disabled = voice === 'text'
     $('#mic-options').hidden = voice === 'text'

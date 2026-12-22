@@ -99,6 +99,8 @@ struct Tree {
     targets: Vec<Target>,
     spans: Vec<Span>,
     secure: bool,
+    #[serde(default)]
+    offscreen_password: bool,
     changed: bool,
     partial: bool,
 }
@@ -228,10 +230,11 @@ impl Native {
             frame.clocks.capture = ms;
             frame.jpeg = image.jpeg;
         }
-        if ax.secure {
+        if ax.secure || ax.offscreen_password {
             self.release_capture();
             frame.jpeg.clear();
-            frame.restricted = true;
+            frame.restricted = ax.secure;
+            frame.offscreen_password = ax.offscreen_password;
         }
         frame.document = ax.document;
         frame.x_page = ax.x_page;
@@ -250,6 +253,7 @@ impl Native {
             && !ax.partial
             && !pixels
             && !frame.restricted
+            && !frame.offscreen_password
             && frame.field_values.is_empty()
             && crate::guard::injection_region(&frame).is_none()
             && ax_ms < 32.
@@ -258,9 +262,10 @@ impl Native {
             ensure!(selected()? == win, "Front window changed during capture");
             let (retry, ms) = tree(&win);
             frame.clocks.ax_scan += ms;
-            if retry.secure {
+            if retry.secure || retry.offscreen_password {
                 self.release_capture();
-                frame.restricted = true;
+                frame.restricted = retry.secure;
+                frame.offscreen_password = retry.offscreen_password;
             }
             if retry.secure
                 || !retry.spans.is_empty()
@@ -278,7 +283,11 @@ impl Native {
         if incomplete {
             frame.source.push_str(" (partial)");
         }
-        if !frame.restricted && needs_ocr(&frame) && (pixels || frame.x_page.text.is_empty()) {
+        if !frame.restricted
+            && !frame.offscreen_password
+            && needs_ocr(&frame)
+            && (pixels || frame.x_page.text.is_empty())
+        {
             match capture(&win, true, pixels) {
                 Ok((pic, ms)) => {
                     frame.clocks.capture += ms;
@@ -723,7 +732,7 @@ impl DesktopDriver for Native {
                 bounds: ax.bounds,
                 ..Default::default()
             },
-            restricted: ax.secure,
+            restricted: ax.secure || ax.offscreen_password,
             field_values: ax.values,
             document: ax.document,
             x_page: ax.x_page,

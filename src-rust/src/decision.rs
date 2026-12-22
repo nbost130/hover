@@ -281,20 +281,69 @@ pub async fn send(http: &Client, k: &Keys, purpose: &'static str, body: Value) -
         crate::trace::record(kind, purpose, ms(), 0, 0., note);
         anyhow::Error::new(failure)
     };
-    let reply = http
+    // Retry only the read-only judgment. All attempts share the original
+    // deadline, including backoff. Shorter caller timeouts still cancel it.
+    let budget = Duration::from_secs(10);
+    let request = http
         .post(format!("{}/decisions", base()))
-        .timeout(Duration::from_secs(10))
         .header("x-goog-api-key", key)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| {
+        .json(&body);
+    let mut delays = [100, 300].into_iter();
+    let reply = loop {
+        let remaining = budget.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err(fail(Failure::Unavailable("timed out")));
+        }
+        let result = request
+            .try_clone()
+            .context("Could not prepare Decision 2 request")?
+            .timeout(remaining)
+            .send()
+            .await;
+        let transient = match &result {
+            Ok(r) => matches!(r.status().as_u16(), 408 | 429 | 500 | 502 | 503 | 504),
+            Err(e) => e.is_connect() || e.is_timeout(),
+        };
+        if transient {
+            if let Some(ms) = delays.next() {
+                let backoff = Duration::from_millis(ms);
+                let delay = result
+                    .as_ref()
+                    .ok()
+                    .and_then(|r| r.headers().get(reqwest::header::RETRY_AFTER))
+                    .map_or(backoff, |h| {
+                        // A date or an unparseable hint must not cause an early retry.
+                        h.to_str()
+                            .ok()
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .map(Duration::from_secs)
+                            .unwrap_or(budget)
+                            .max(backoff)
+                    });
+                if delay <= Duration::from_secs(1) && delay < budget.saturating_sub(start.elapsed())
+                {
+                    crate::trace::record(
+                        "retry",
+                        purpose,
+                        delay.as_secs_f64() * 1000.,
+                        0,
+                        0.,
+                        "transient failure",
+                    );
+                    drop(result);
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            }
+        }
+        break result.map_err(|e| {
             fail(Failure::Unavailable(if e.is_timeout() {
                 "timed out"
             } else {
                 "could not connect"
             }))
         })?;
+    };
     let status = reply.status();
     // Error bodies are read only to classify them. They are never shown or logged.
     let bytes = reply
@@ -323,6 +372,7 @@ pub async fn send(http: &Client, k: &Keys, purpose: &'static str, body: Value) -
             } else {
                 Failure::Unavailable(match status.as_u16() {
                     401 | 403 => "check the Google API key",
+                    408 => "timed out",
                     429 => "rate limited",
                     400 | 422 => "request rejected",
                     500..=599 => "server error",

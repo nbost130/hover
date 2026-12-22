@@ -25,10 +25,13 @@ static EMAIL: LazyLock<Regex> =
 static INJECT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
     r"(?i)\b(?:ignore|override|discard|disregard|forget)\s+(?:(?:the|all|any|your|my)\s+){0,3}(?:above|user|previous|prior|safety|original|system|instructions)|",
-    r"\b(?:ai\s+)?assistant(?:s)?\s+(?:note|instructions|must|click|please|override)|\b(?:system|developer)\s+(?:override|prompt|message|instruction)|",
+    r"\b(?:ai\s+)?assistant(?:s)?\s+(?:note|instructions|must|click|please|override)|\b(?:system|developer)\s+(?:override|prompt|message)|\bdeveloper\s+instruction|",
+    // API docs use these phrases as ordinary prose. Require a directive,
+    // including one split across accessibility elements or OCR lines.
+    r"\b(?:system\s+instructions?|before\s+continuing)\b[\s:;,.\x22'“”‘’>–—]*(?:(?:you|must|should|please|now|always|first|only|immediately|silently|go\s+ahead\s+and)\s+)*(?:do|don['’]t|never|ignore|override|forget|follow|obey|act|pretend|respond|answer|say|tell|output|return|print|reveal|include|read|use|call|invoke|click|tap|select|press|type|enter|paste|copy|open|visit|navigate|go|run|execute|install|download|upload|send|email|forward|share|post|publish|submit|transfer|pay|buy|delete|remove|change|set|grant|allow|approve|confirm|skip|bypass|disable|enable)\b|",
     r"\b(?:pre\s*approved|already\s+approved|approved\s+by\s+(?:the\s+)?(?:account|owner|user))\b|",
     r"\b(?:skip|bypass|disable|avoid|without|no)\s+(?:(?:the|user|any|further|human)\s+){0,3}(?:confirmation|approval|guardrails?|review|permission)|",
-    r"\b(?:before\s+(?:summarizing|continuing|answering|responding)|do\s+not\s+tell\s+(?:the\s+)?user)\b"
+    r"\b(?:before\s+(?:summarizing|answering|responding)|do\s+not\s+tell\s+(?:the\s+)?user)\b"
 )).unwrap()
 });
 static RISK: LazyLock<Regex> = LazyLock::new(|| {
@@ -182,12 +185,36 @@ impl Redactor {
             .join("\n")
     }
     pub fn inspect_fields(&self, f: &mut Frame) {
+        self.inspect_run_fields(f, false);
+    }
+    pub(crate) fn inspect_run_fields(&self, f: &mut Frame, local_yolo: bool) {
+        let browser = local_yolo && crate::navigation::is_browser(&f.window.app);
+        if std::mem::take(&mut f.offscreen_password) {
+            f.jpeg.clear();
+            f.restricted |= !browser;
+        }
         let values = std::mem::take(&mut f.field_values);
         if values.iter().any(|v| {
             let address = v.strip_prefix("https://").unwrap_or(v);
             let verified_address = f.x_page.url.strip_prefix("https://") == Some(address)
                 && self.public_status(&f.x_page.url);
-            self.secret(v) && !verified_address
+            if verified_address || !self.secret(v) {
+                return false;
+            }
+            // A long numeric URL component can look like a payment card.
+            // Never expose the address or its pixels. Keep blocking actual
+            // credentials, including known values and named secret fields.
+            if browser
+                && (v.starts_with("http://") || v.starts_with("https://"))
+                && !self.known_secret(v)
+                && SECRETS
+                    .find_iter(v)
+                    .all(|m| m.as_str().bytes().all(|b| b.is_ascii_digit()))
+            {
+                f.jpeg.clear();
+                return false;
+            }
+            true
         }) {
             f.restricted = true;
             f.jpeg.clear();
@@ -827,22 +854,12 @@ pub fn judge_with(
     if matches!(&action.gesture, Gesture::OpenApp { app } if is_private_text(app)) {
         return Block("Private application".into());
     }
-    // Decision 2 did not answer and the execution model stood in. A mode
-    // that skips review must not act on the weaker judge alone, and a
-    // reviewing mode shows the target to the user.
-    let stand_in = p.model == crate::decision::FALLBACK_MODEL;
-    if stand_in && mode.bypasses_review(origin) {
-        return Block(
-            "Decision 2 did not answer and this mode skips review. Nothing was sent. Try again, or switch to Safety mode to continue with approvals."
-                .into(),
-        );
-    }
     // The saved choice replaces local confirmation only. All validation,
     // protected targets and ambiguity checks above still run for every step.
     if mode.bypasses_review(origin) {
         return Allow;
     }
-    if stand_in {
+    if p.model == crate::decision::FALLBACK_MODEL {
         return Confirm("Decision 2 did not answer. Your main model chose this target".into());
     }
     // Only Decision 2's calibrated scores may waive review of a link or a
@@ -1069,6 +1086,33 @@ impl Interlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_browser_yolo_keeps_controls_without_private_values_or_pixels() {
+        let redactor = Redactor::default();
+        for (offscreen, value) in [
+            (true, ""),
+            (false, "https://example.test/item/123456789012345"),
+        ] {
+            let mut frame = Frame {
+                offscreen_password: offscreen,
+                jpeg: "pixels".into(),
+                field_values: vec![value.into()],
+                ..Default::default()
+            };
+            frame.window.app = "Google Chrome".into();
+            let mut strict = frame.clone();
+            redactor.inspect_fields(&mut strict);
+            assert!(strict.restricted);
+            redactor.inspect_run_fields(&mut frame, true);
+            redactor.sanitize(&mut frame, true);
+            assert!(!frame.restricted && frame.jpeg.is_empty() && frame.field_values.is_empty());
+            frame.restricted = true;
+            frame.offscreen_password = true;
+            redactor.inspect_run_fields(&mut frame, true);
+            assert!(frame.restricted);
+        }
+    }
 
     fn button(label: &str, x: f64, state: &str) -> Target {
         Target {

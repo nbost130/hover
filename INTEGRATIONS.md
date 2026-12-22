@@ -50,6 +50,20 @@ On a Mac, sign in to X in the browser and enable desktop control before using Gr
 
 If Best Buy Canada declines the live store view and Firecrawl is connected, Hover sends the product search term to Firecrawl Search. This can use Firecrawl credits. Hover filters the results to product links on Best Buy Canada. When Decision 2 is enabled it can rank returned titles. Research labels these as snippets. There is no checkout or further access to the refused page.
 
+### Use subscription API credits
+
+Use dedicated grant-only accounts with no purchased balance, postpaid billing or automatic reload. Hover cannot see a provider's grant balance or detect changes to billing. Disable **Use verified API credits first** before changing those settings. Other clients and manually selected API providers can spend outside Hover's routing limit.
+
+Save the keys in Connections. To verify and authorize the saved keys, run the following from `src-rust` on the Mac where Hover runs. This sends six synthetic text-only screens per available provider and permits up to $1 per provider over 31 days. The benchmark authorizes a key only after all six targets match. Replacing a key requires another verification.
+
+```sh
+cargo test --locked --no-default-features --lib benchmark_credit_routes -- --ignored --nocapture
+```
+
+Enable **Route tasks across subscriptions** and **Use verified API credits first** in Connections. Start from Claude CLI with model `sonnet` or the Terra Fast preset. Hover tries GPT-4.1 mini for interactive requests and Sonnet 4.6 for incremental desktop planning. The same screen-sharing controls apply. Decision 2, Background mode, connected clients and explicit provider selections keep their own routes.
+
+Hover reserves an estimated maximum before each API request. It charges the reservation against a rolling $90 per provider over 31 days, including the benchmark. It replaces the reservation with a conservative token cost when usage arrives. Interrupted calls retain their reservation. A missing ledger, missing approval, insufficient headroom or API failure sends the request back to its subscription route. Keep the local `credit-routing.sqlite` file with the profile. Estimates use the rates in `src/providers/credits.rs` and do not track provider price changes.
+
 ### Keep your model while changing voice
 
 A voice session uses a separate connection. For example, select ChatGPT as the model, then choose Gemini Live 1 under the microphone on **Session**. A voice tool that requests desktop work goes through the same native policy and current desktop mode as a typed task. Choosing the Gemini model alone has no effect on your microphone or current voice choice.
@@ -153,6 +167,16 @@ To allow desktop requests, stop the bridge, enable **Desktop requests**, start t
 ### About subscription sign-ins
 
 Codex and Claude modes run the vendor's own command line tool on your machine, one call at a time, with tools and file access switched off and a scrubbed environment. Hover does not read, copy or store those tools' credentials. Whether a subscription may be used for automated work is set by each vendor's terms, which change. If you are unsure, use an API key or a local model.
+
+For multi-step desktop tasks, Hover keeps one Claude CLI process open for up to six text planning calls in the same window. That process can see earlier turns in the task. Hover starts fresh when the window identity, title or bounds change, and closes the process when the task ends. Screenshot requests and independent target checks use separate processes. Claude session persistence stays disabled.
+
+If the planner returns an invalid action, Hover discards that process and requests one fresh plan within the original timeout. This retry happens before desktop input.
+
+To compare the two approaches, run the following from `src-rust` with a signed-in Claude subscription. The benchmark uses subscription capacity. It alternates fresh and persistent calls across six synthetic screens with 160 controls each, moving the target every turn. Mode 0 starts a fresh process and mode 1 reuses the planner. Times include CLI startup and response parsing. The benchmark sends no desktop input and reads no real screens.
+
+```sh
+cargo test --locked --no-default-features --lib benchmark_claude_planner -- --ignored --nocapture
+```
 
 ### Connect Claude Code in a private project scope
 

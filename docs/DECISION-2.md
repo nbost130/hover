@@ -53,15 +53,19 @@ Local rules run as well and can only make the result stricter: private windows, 
 - **Decision 2 off.** No key, turned off in Connections, Device only, or today's budget spent. Your main model is asked the same five questions as JSON. Its self-reported risk numbers never waive a review: in Safety mode, links and text entry get a review card.
 - **Explicit single clicks** ("click Save") skip the intent question and go straight to the five checks.
 
+In a multi-step task, Hover can also match “click on the Refresh button” to a single visible Refresh button. Decision 2 must agree on that control. Hover keeps the usual checks before acting and verifies the result. For a single, verified click in the same window with no further instructions, it can report the result without asking the main model to compose a reply.
+
 ## When it fails
+
+Hover retries a Decision 2 request up to twice on connection failures, timeouts and HTTP 408, 429, 500, 502, 503 or 504. It waits 100 ms and then 300 ms within the original deadline. A longer server delay takes precedence. If the server asks for more than a second, gives a date or the delay would exceed the deadline, Hover stops retrying. These retries never repeat desktop input. Safety refusals, authentication errors and malformed replies receive no retry.
 
 | Failure | Safety mode | YOLO mode |
 | --- | --- | --- |
-| Timeout, connection, rate limit, server error, unreadable reply | The main model picks the target and a review card says Decision 2 did not answer | Refused. Nothing is sent |
+| Timeout, connection, rate limit, server error, unreadable reply | The main model picks the target and a review card says Decision 2 did not answer | For local and voice requests the main model can choose a validated target without a review card |
 | Google's safety filter rejects the content | Refused. No other model is asked | Refused |
 | Daily budget spent | Same as Decision 2 off | Same as Decision 2 off |
 
-A page cannot force a weaker judge by getting itself rejected or by making the call slow.
+An explicit safety refusal still stops the action. Connected clients still need review for fallback picks.
 
 ## See it for yourself
 
@@ -72,6 +76,8 @@ Decision 2 · Google API · Decision 2 asked once, 198 ms · main model not aske
 ```
 
 The full record is in the reply's `trace` field: calls, purposes, time, input tokens, cost, each skip with its reason, each fallback.
+
+`decision_retries` lists the purpose of each retry. In the action journal, `planning` measures choosing a move, including a concurrent suggestion. `selection` measures any additional target check. The desktop loop reports their sum as `decision`. `paused` records time waiting for approval or resume since the previous journal entry. `feedback` measures verification after input. All times are in milliseconds.
 
 ## What we measured
 

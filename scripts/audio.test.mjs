@@ -4,7 +4,7 @@ import { voiceLine, reviseSpeech, finishSpeech } from '../public/voice-receipts.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
-import { Conversation, LiveInput, pcm, echoSafe, TRANSIENT_MS, WARM_MS, LEAD, FADE } from '../public/audio.js'
+import { Conversation, LiveInput, pcm, TRANSIENT_MS, WARM_MS, LEAD, FADE } from '../public/audio.js'
 
 test('A spoken workflow receipt keeps the playback handoff until the last sample', () => {
   const modes = []
@@ -177,10 +177,58 @@ for (const rate of [16000, 44100, 48000, 96000]) {
     assert(packets.slice(50).every((v) => v.every((n) => n === -32768)))
   })
 }
-test('Speaker guard, microphone transient and warm-up windows', () => {
-  assert.equal(echoSafe(TRANSIENT_MS - 1, false), false)
-  assert.equal(echoSafe(TRANSIENT_MS, false), true)
-  assert.equal(echoSafe(2000, true), false)
+test('Gemini forwards speech during playback and discards interrupted audio', async (t) => {
+  const saved = [globalThis.AudioContext, globalThis.AudioWorkletNode]
+  t.after(() => {
+    ;[globalThis.AudioContext, globalThis.AudioWorkletNode] = saved
+  })
+  globalThis.AudioContext = class {
+    audioWorklet = { addModule: async () => {} }
+    async resume() {}
+    async close() {}
+    createMediaStreamSource() { return { connect() {}, disconnect() {} } }
+  }
+  globalThis.AudioWorkletNode = class { port = {}; disconnect() {} }
+  for (const service of ['gemini4', 'gemini']) {
+    const sent = []
+    const call = new Conversation(async (op, data) => {
+      if (op === 'voice_input') sent.push(data.kind)
+      return { id: 'test' }
+    }, () => {}, async () => ({ getAudioTracks: () => [], getTracks: () => [] }))
+    call.observeInput = () => {}
+    await call.start({voice: service})
+    try {
+      let queued = 0
+      call.player = { active: () => queued > 0, push: () => queued++, stop: () => queued = 0, afterPlayback() {} }
+      const audio = { type: 'audio', data: 'AAABAA==' }
+      const mic = () => call.node.port.onmessage({ data: new Int16Array(320).fill(1500) })
+      call.receive(audio)
+      mic()
+      assert.deepEqual(sent, [])
+      await new Promise(resolve => setTimeout(resolve, TRANSIENT_MS + 20))
+      mic()
+      assert.deepEqual(sent, ['audio'])
+      call.receive({type:'interrupt'})
+      assert.equal(queued, 0)
+      call.receive(audio)
+      assert.equal(call.interrupt(), true)
+      call.receive(audio)
+      assert.equal(queued, 0)
+      call.receive({type:'turn'})
+      call.receive(audio)
+      assert.equal(queued, 1)
+      call.receive({type:'turn'})
+      call.receive({type:'text', role:'user', text:'Wait'})
+      assert.equal(queued, 0)
+      call.muted = true
+      mic()
+      assert.deepEqual(sent, ['audio'])
+    } finally {
+      await call.end()
+    }
+  }
+})
+test('Microphone transient and warm-up windows', () => {
   assert.equal(WARM_MS, TRANSIENT_MS + 45 * 20)
   assert.equal(LEAD, 0.055)
   assert.equal(FADE, 0.006)

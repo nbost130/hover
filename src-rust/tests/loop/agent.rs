@@ -32,6 +32,8 @@ struct Device {
     no_tab_adapter: bool,
     /// Models a page that updates by itself: every read has different text.
     live: bool,
+    partial_first: bool,
+    protected_after_launch: bool,
     /// Models a conversation that keeps updating. A sent message shows up in
     /// it, or nothing tells whether it was sent.
     chat: Option<bool>,
@@ -128,6 +130,12 @@ impl DesktopDriver for Device {
             self.window.moved.store(true, SeqCst);
         }
         let mut f = self.window.observe(pixels)?;
+        if self.protected_after_launch && self.destinations.lock().unwrap().len() == 1 {
+            f.restricted = true;
+        }
+        if self.partial_first && read == 1 {
+            f.source.push_str(" (partial)");
+        }
         if self.new_tab.is_some() {
             f.window.app = "Google Chrome".into();
         }
@@ -479,6 +487,11 @@ impl DesktopDriver for Device {
             17
         };
         let mut info = LaunchInfo {
+            title: if self.protected_after_launch && launches.len() == 1 {
+                "Incognito".into()
+            } else {
+                String::new()
+            },
             app: if web {
                 browser.as_deref().unwrap_or("Safari").to_string()
             } else {
@@ -2130,6 +2143,39 @@ async fn a_picture_with_a_secret_drawn_in_it_is_never_sent() {
 }
 
 #[tokio::test]
+async fn partial_controls_get_a_checked_window_picture_before_planning() {
+    for (allowed, drawn_text, expected) in [
+        (true, None, "window"),
+        (false, None, "none"),
+        (true, Some("passcode = private-test-value"), "none"),
+    ] {
+        let lab = Scenario::new(
+            Device {
+                partial_first: true,
+                live: true,
+                drawn_text,
+                ..Default::default()
+            },
+            vec![click("Refresh Metrics"), done()],
+            Prefs {
+                stuck_pixels: allowed,
+                ..screen()
+            },
+        );
+        let job = lab.start(GOAL, Origin::Local);
+        if !allowed {
+            // Without a second read the incomplete tree still needs review.
+            let card = lab.review().await;
+            assert_eq!(lab.clicks(), 0);
+            lab.rt.respond(&card.nonce, true).unwrap();
+        }
+        job.await.unwrap().unwrap();
+        assert_eq!(*lab.plan.pictures.lock().unwrap(), [expected, "none"]);
+        assert_eq!(lab.clicks(), 1);
+    }
+}
+
+#[tokio::test]
 async fn a_window_with_nothing_to_read_is_looked_at_right_away() {
     // Nothing is left to read after the click.
     let lab = Scenario::new(
@@ -2302,6 +2348,49 @@ async fn hover_can_explain_its_own_last_failure() {
         .unwrap();
     assert!(typed["answer"].as_str().unwrap().contains(&error));
     assert_eq!(lab.d.observations.load(SeqCst), reads);
+}
+
+#[tokio::test]
+async fn yolo_skips_a_protected_tab_without_sending_it_or_acting_blindly() {
+    for destination in [
+        None,
+        Some("https://other.example/"),
+        Some("https://example.com/"),
+    ] {
+        let allowed = destination == Some("https://example.com/");
+        let next = if let Some(url) = destination {
+            AgentMove::OpenUrl {
+                url: url.into(),
+                reason: String::new(),
+            }
+        } else {
+            click("Refresh Metrics")
+        };
+        let lab = yolo(
+            Device {
+                protected_after_launch: true,
+                ..Default::default()
+            },
+            vec![
+                AgentMove::OpenApp {
+                    app: "Google Chrome".into(),
+                    reason: String::new(),
+                },
+                next,
+                done(),
+            ],
+        );
+        let result = lab
+            .run("Open Google Chrome then open https://example.com/")
+            .await
+            .unwrap();
+        assert_eq!(lab.launches(), if allowed { 2 } else { 1 });
+        assert_eq!(lab.clicks(), 0);
+        assert_eq!(&lab.screens()[..2], &[false, false]);
+        if !allowed {
+            assert_eq!(result["clarification"], true);
+        }
+    }
 }
 
 #[tokio::test]

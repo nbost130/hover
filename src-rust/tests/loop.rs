@@ -440,6 +440,9 @@ async fn widget_picks_one_model_at_a_time_without_changing_access_or_accepting_a
     use reflexdesk::settings::CodexPreset;
     for (preset, variant) in [
         ("astra_fast", CodexPreset::AstraFast),
+        ("sol_fast", CodexPreset::SolFast),
+        ("terra_fast", CodexPreset::TerraFast),
+        ("terra_standard", CodexPreset::TerraStandard),
         ("sol_ultrafast", CodexPreset::SolUltrafast),
         ("codex", CodexPreset::Standard),
     ] {

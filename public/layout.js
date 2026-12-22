@@ -28,19 +28,21 @@ export const providers = {
 export const codexPresets = {
   standard: 'Standard · CLI or custom model',
   astra_fast: 'Astra 6.3 · Fast',
+  terra_standard: 'Terra 6.1 · Standard',
+  terra_fast: 'Terra 6.1 · Fast',
+  sol_fast: 'Sol 6.2 · Fast',
   sol_ultrafast: 'Sol 6.2 · Ultrafast',
 }
 const executors = {
   ...providers,
-  astra_fast: codexPresets.astra_fast,
-  sol_ultrafast: codexPresets.sol_ultrafast,
+  ...Object.fromEntries(Object.entries(codexPresets).filter(([key]) => key !== 'standard')),
 }
 export const executionChoice = (prefs) =>
   prefs.vessel === 'codex' && prefs.codex_preset && prefs.codex_preset !== 'standard'
     ? prefs.codex_preset
     : prefs.vessel
 export const executionPrefs = (value) =>
-  ['astra_fast', 'sol_ultrafast', 'codex'].includes(value)
+  value === 'codex' || (value !== 'standard' && Object.hasOwn(codexPresets, value))
     ? { vessel: 'codex', codex_preset: value === 'codex' ? 'standard' : value }
     : { vessel: value }
 export const voices = {
@@ -343,7 +345,7 @@ function voiceChooser() {
     fish_realtime: 'Direct speech to speech. Billed even on mute.',
     gemini: 'Multilingual conversation and local tools',
     duplex: 'Talk at the same time. Billed even on mute.',
-    gemini4: 'Classic voice with press-to-interrupt',
+    gemini4: 'Speak to interrupt a reply',
     text: 'Keep the microphone off',
   }
   return `<dialog id="voice-chooser" aria-labelledby="chooser-title">

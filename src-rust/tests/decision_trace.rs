@@ -25,6 +25,8 @@ enum Decisions {
     Injection,
     External,
     ServerError,
+    Recover,
+    RateLimit,
     SafetyRefusal,
     Malformed,
 }
@@ -68,6 +70,17 @@ async fn decisions(State(lab): State<Lab>, Json(body): Json<Value>) -> impl Into
     lab.note("decision");
     let mode = *lab.decisions.lock().unwrap();
     match mode {
+        Decisions::Recover if lab.count("decision") <= 2 => {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({}))).into_response()
+        }
+        Decisions::RateLimit => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("retry-after", "60")],
+                Json(json!({})),
+            )
+                .into_response()
+        }
         Decisions::ServerError => {
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":{}}))).into_response()
         }
@@ -233,6 +246,13 @@ impl DesktopDriver for Desk {
             source: "fixture".into(),
             ..Default::default()
         };
+        if self.lab.count("browser fixture") > 0 {
+            frame.window.app = "Google Chrome".into();
+            frame.offscreen_password = true;
+            frame
+                .field_values
+                .push("https://example.test/item/123456789012345".into());
+        }
         for (i, label) in self.buttons.lock().unwrap().iter().enumerate() {
             frame.targets.push(Target {
                 label: (*label).into(),
@@ -320,11 +340,59 @@ async fn decision_two_is_asked_before_every_click_and_failures_never_weaken_revi
     assert_eq!(reply["via"], "Decision 2 · Google API");
     assert_eq!(reply["trace"]["decision_for"][0], "target");
 
+    lab.reset(Decisions::Recover);
+    let rt = runtime(Mode::Yolo, true);
+    let reply = run(rt.clone(), "recover", "Click Refresh")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        reply["trace"]["decision_retries"],
+        json!(["target", "target"])
+    );
+    assert_eq!(lab.before_first("decision", "dispatch"), 3);
+    assert_eq!(lab.count("dispatch"), 1);
+    assert_eq!(lab.count("executor"), 0);
+    assert!(rt
+        .store
+        .history()
+        .unwrap()
+        .iter()
+        .any(|r| { r.clocks.selection > 0. && r.clocks.selection == r.clocks.decision }));
+
+    lab.reset(Decisions::RateLimit);
+    run(runtime(Mode::Yolo, true), "limited", "Click Refresh")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lab.before_first("decision", "dispatch"), 1);
+    assert_eq!(lab.before_first("executor", "dispatch"), 1);
+    assert_eq!(lab.count("dispatch"), 1);
+
+    lab.reset(Decisions::Normal);
+    let rt = runtime(Mode::Yolo, true);
+    let reply = run(rt.clone(), "quick", "Please click on the Refresh button")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply["verified"], true);
+    assert_eq!(lab.count("dispatch"), 1);
+    assert_eq!(lab.count("executor"), 0);
+    assert!(rt.store.history().unwrap().iter().any(|r| {
+        r.clocks.planning > 0.
+            && r.clocks.feedback > 0.
+            && (r.clocks.decision - r.clocks.planning - r.clocks.selection).abs() < 0.01
+    }));
+
     // C3. A request that enters the step-by-step loop and starts with a
     // literal click: the execution model is not started before that click.
     lab.reset(Decisions::Normal);
     let rt = runtime(Mode::Yolo, true);
-    let job = run(rt.clone(), "c3", "Click Refresh then scroll down");
+    let job = run(
+        rt.clone(),
+        "c3",
+        "Click on the Refresh button then scroll down",
+    );
     for _ in 0..400 {
         if lab.count("dispatch") >= 1 {
             break;
@@ -472,6 +540,12 @@ async fn decision_two_is_asked_before_every_click_and_failures_never_weaken_revi
     assert_eq!(lab.count("dispatch"), 0);
     rt.respond(&card.nonce, false).unwrap();
     assert!(job.await.unwrap().is_err());
+    assert!(rt
+        .store
+        .history()
+        .unwrap()
+        .iter()
+        .any(|r| r.clocks.paused > 0.));
     assert_eq!(lab.count("dispatch"), 0);
 
     // C6. Decision 2 fails with a server error. In Safety mode the execution
@@ -501,22 +575,38 @@ async fn decision_two_is_asked_before_every_click_and_failures_never_weaken_revi
         assert!(job.await.unwrap().is_err());
         assert_eq!(lab.count("dispatch"), 0);
     }
-    // The same failure in a mode that skips review refuses outright.
-    lab.reset(Decisions::ServerError);
-    let refused = run(runtime(Mode::Yolo, true), "c6y", "Click Refresh")
-        .await
-        .unwrap();
-    assert!(refused
+    lab.reset(Decisions::Normal);
+    lab.note("browser fixture");
+    let blocked = run(
+        runtime(Mode::Drive, true),
+        "strict-browser",
+        "Click Refresh",
+    )
+    .await
+    .unwrap();
+    assert!(blocked
         .unwrap_err()
         .to_string()
-        .contains("Decision 2 did not answer"));
+        .contains("Protected window"));
     assert_eq!(lab.count("dispatch"), 0);
+    // Local YOLO can dispatch the validated stand-in pick exactly once.
+    lab.reset(Decisions::ServerError);
+    lab.note("browser fixture");
+    let rt = runtime(Mode::Yolo, true);
+    run(rt.clone(), "c6y", "Click Refresh")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(lab.count("decision") >= 3);
+    assert!(lab.count("executor") >= 1);
+    assert_eq!(lab.count("dispatch"), 1);
     // A safety refusal is final: no stand-in model, no input.
     lab.reset(Decisions::SafetyRefusal);
     let refused = run(runtime(Mode::Drive, true), "c6s", "Click Refresh")
         .await
         .unwrap();
     assert!(refused.unwrap_err().to_string().contains("safety"));
+    assert_eq!(lab.count("decision"), 1);
     assert_eq!(lab.count("executor"), 0);
     assert_eq!(lab.count("dispatch"), 0);
 

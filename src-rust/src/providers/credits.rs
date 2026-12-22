@@ -1,0 +1,282 @@
+//! Grant-only routing is scoped to a user run. Never touch probes, MCP,
+//! background work, explicit API selections or global CLI credentials.
+use super::*;
+use crate::settings::{data_dir, CodexPreset};
+use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
+use sha2::{Digest, Sha256};
+use std::future::Future;
+use time::OffsetDateTime;
+
+tokio::task_local! { static ENABLED: bool; }
+pub(crate) async fn scope<F: Future>(enabled: bool, work: F) -> F::Output {
+    ENABLED.scope(enabled, work).await
+}
+pub(crate) fn route(p: &Prefs, mode: Mode, origin: Origin) -> bool {
+    p.credit_routing
+        && p.routes_subscriptions()
+        && origin != Origin::Mcp
+        && mode != Mode::Background
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Route {
+    Interactive,
+    Desktop,
+}
+pub(super) fn active(p: &Prefs) -> Option<Route> {
+    if p.local_only || !ENABLED.try_with(|v| *v).unwrap_or(false) {
+        return None;
+    }
+    if p.vessel == Vessel::Codex && p.codex_preset == CodexPreset::SolFast {
+        Some(Route::Desktop)
+    } else if p.routes_subscriptions() {
+        Some(Route::Interactive)
+    } else {
+        None
+    }
+}
+
+// Integer nanodollars. Use full uncached prices even on cache hits.
+// https://developers.openai.com/api/docs/models/gpt-4.1-mini
+// https://platform.claude.com/docs/en/about-claude/pricing
+const USD: i64 = 1_000_000_000;
+const WINDOW: i64 = 31 * 86400;
+fn ledger() -> PathBuf {
+    data_dir().join("credit-routing.sqlite")
+}
+fn now() -> i64 {
+    OffsetDateTime::now_utc().unix_timestamp()
+}
+fn open() -> Result<Connection> {
+    let db = Connection::open_with_flags(ledger(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    db.busy_timeout(Duration::from_millis(100))?;
+    Ok(db)
+}
+#[cfg(test)]
+fn initialize(db: &Connection) -> Result<()> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS approvals(provider TEXT PRIMARY KEY, binding BLOB NOT NULL);
+    CREATE TABLE IF NOT EXISTS calls(id INTEGER PRIMARY KEY, provider TEXT NOT NULL, at INTEGER NOT NULL,
+    amount INTEGER NOT NULL CHECK(amount>=0), bench INTEGER NOT NULL, pending INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS by_time ON calls(provider, at);")?;
+    Ok(())
+}
+impl Route {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Interactive => "openai",
+            Self::Desktop => "anthropic",
+        }
+    }
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Interactive => "GPT-4.1 mini · OpenAI API",
+            Self::Desktop => "Sonnet 4.6 · Claude API",
+        }
+    }
+    pub(super) fn prefs(self) -> Prefs {
+        Prefs {
+            vessel: match self {
+                Self::Interactive => Vessel::Openai,
+                Self::Desktop => Vessel::Anthropic,
+            },
+            openai_model: "gpt-4.1-mini".into(),
+            anthropic_model: "claude-sonnet-4-6".into(),
+            ..Prefs::default()
+        }
+    }
+    fn binding(self, k: &Keys) -> Result<Vec<u8>> {
+        ensure!(
+            matches!(k.sources().get(self.name()), Some(&"vault" | &"home")),
+            "No saved key"
+        );
+        Ok(Sha256::digest(k.need(self.name())?.as_bytes()).to_vec())
+    }
+    fn price(self, usage: &Value) -> Option<i64> {
+        let field = |key: &str| i64::try_from(usage[key].as_u64()?).ok();
+        let mut input = field("input_tokens")?;
+        let output = field("output_tokens")?;
+        let (i, o) = match self {
+            Self::Interactive => (400, 1600),
+            Self::Desktop => {
+                for key in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
+                    if !usage[key].is_null() {
+                        input = input.checked_add(field(key)?)?;
+                    }
+                }
+                (3000, 15000)
+            }
+        };
+        if input == 0 || output == 0 {
+            return None;
+        }
+        input.checked_mul(i)?.checked_add(output.checked_mul(o)?)
+    }
+    fn hold(self, bench: bool) -> i64 {
+        // Production covers the entire context and capped output. The fixed
+        // synthetic fixture is text only, <=64 KiB plus protocol overhead.
+        match (self, bench) {
+            (Self::Interactive, true) => 40_000_000,
+            (Self::Desktop, true) => 300_000_000,
+            (Self::Interactive, false) => 500_000_000,
+            (Self::Desktop, false) => 4 * USD,
+        }
+    }
+    fn reserve(self, db: &mut Connection, binding: &[u8], bench: bool, at: i64) -> Result<i64> {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !bench {
+            let approved: Vec<u8> = tx.query_row(
+                "SELECT binding FROM approvals WHERE provider=?",
+                [self.name()],
+                |r| r.get(0),
+            )?;
+            ensure!(approved == binding, "Verify the new account first");
+        }
+        let (all, tests, recent): (i64, i64, i64) = tx.query_row(
+            "SELECT coalesce(sum(amount),0),coalesce(sum(amount*bench),0),
+            count(*) FILTER (WHERE pending=1 AND at>?3) FROM calls WHERE provider=?1 AND at>=?2",
+            params![self.name(), at - WINDOW, at - 60],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let hold = self.hold(bench);
+        ensure!(
+            recent == 0 && all <= 90 * USD - hold && (!bench || tests <= USD - hold),
+            "Credit limit or pending request"
+        );
+        tx.execute(
+            "INSERT INTO calls(provider,at,amount,bench,pending) VALUES(?,?,?,?,1)",
+            params![self.name(), at, hold, bench],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
+    }
+    pub(crate) async fn call(
+        self,
+        http: &Client,
+        k: &Keys,
+        text: &str,
+        image: Option<&str>,
+        structured: bool,
+        bench: bool,
+    ) -> Result<String> {
+        ensure!(
+            !bench || (cfg!(test) && text.len() <= 65536 && image.is_none()),
+            "Invalid fixture"
+        );
+        let binding = self.binding(k)?;
+        let prefs = self.prefs();
+        let target = crate::endpoint::Target::new(&prefs, k)?;
+        let id = self.reserve(&mut open()?, &binding, bench, now())?;
+        let (answer, usage) = target.credit_request(http, text, image, structured).await?;
+        let amount = self.price(&usage).context("No valid API usage")?;
+        ensure!(amount <= self.hold(bench), "Unexpected API usage");
+        ensure!(
+            open()?.execute(
+                "UPDATE calls SET amount=?,pending=0 WHERE id=? AND provider=? AND pending=1",
+                params![amount, id, self.name()]
+            )? == 1,
+            "Missing reservation"
+        );
+        crate::meter::record(
+            "credit",
+            json!({"provider":self.name(),"usd":amount as f64/USD as f64,"benchmark":bench}),
+        );
+        answer
+    }
+    #[cfg(test)]
+    pub(crate) fn setup(self) -> Result<()> {
+        crate::settings::private_dir(&data_dir())?;
+        initialize(&Connection::open(ledger())?)
+    }
+    #[cfg(test)]
+    pub(crate) fn approve(self, k: &Keys) -> Result<()> {
+        open()?.execute(
+            "INSERT OR REPLACE INTO approvals VALUES(?,?)",
+            params![self.name(), self.binding(k)?],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn holds_survive_reopen_and_block_overspend_until_outside_window() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("usage.sqlite");
+        let mut db = Connection::open(&path)?;
+        initialize(&db)?;
+        let r = Route::Interactive;
+        assert!(r.reserve(&mut db, b"a", false, 0).is_err());
+        for provider in ["openai", "anthropic"] {
+            db.execute("INSERT INTO approvals VALUES(?,?)", params![provider, b"a"])?;
+        }
+        assert!(r.reserve(&mut db, b"changed", false, 0).is_err());
+        db.execute(
+            "INSERT INTO calls(provider,at,amount,bench,pending) VALUES('openai',0,?,0,0)",
+            [90 * USD - r.hold(false)],
+        )?;
+        r.reserve(&mut db, b"a", false, 0)?;
+        drop(db);
+        let mut db = Connection::open(path)?;
+        assert!(r.reserve(&mut db, b"a", false, WINDOW).is_err());
+        Route::Desktop.reserve(&mut db, b"a", false, 1)?;
+        r.reserve(&mut db, b"a", false, WINDOW + 1)?;
+        Ok(())
+    }
+    #[test]
+    fn synthetic_spend_is_limited_even_after_timeouts() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        initialize(&db)?;
+        let r = Route::Desktop;
+        r.reserve(&mut db, b"a", true, 0)?;
+        assert!(r.reserve(&mut db, b"a", true, 1).is_err());
+        r.reserve(&mut db, b"a", true, 61)?;
+        r.reserve(&mut db, b"a", true, 122)?;
+        assert!(r.reserve(&mut db, b"a", true, 183).is_err());
+        Ok(())
+    }
+    #[test]
+    fn usage_requires_complete_positive_counts() {
+        let usage = json!({"input_tokens":1000,"output_tokens":100});
+        assert_eq!(Route::Interactive.price(&usage), Some(560000));
+        assert_eq!(Route::Desktop.price(&usage), Some(4500000));
+        for bad in [
+            json!({}),
+            json!({"input_tokens":0,"output_tokens":1}),
+            json!({"input_tokens":i64::MAX,"output_tokens":1}),
+        ] {
+            assert!(Route::Desktop.price(&bad).is_none());
+        }
+    }
+    #[tokio::test]
+    async fn subscription_fallback_and_api_scope_are_separate() {
+        let p = Prefs {
+            vessel: Vessel::Claude,
+            claude_model: "sonnet".into(),
+            subscription_routing: true,
+            credit_routing: true,
+            ..Default::default()
+        };
+        assert_eq!(active(&p), None);
+        assert!(!route(&p, Mode::Background, Origin::Local));
+        assert!(!route(&p, Mode::Drive, Origin::Mcp));
+        let sol = p.routed_codex(CodexPreset::SolFast).unwrap();
+        assert!(!route(&sol, Mode::Drive, Origin::Local));
+        scope(route(&p, Mode::Drive, Origin::Voice), async {
+            assert_eq!(active(&p), Some(Route::Interactive));
+            assert_eq!(active(&sol), Some(Route::Desktop));
+            assert_eq!(
+                active(&Prefs {
+                    local_only: true,
+                    ..p.clone()
+                }),
+                None
+            );
+            assert!(Route::Interactive.binding(&Keys::default()).is_err());
+        })
+        .await;
+        assert_eq!(active(&p), None);
+    }
+}

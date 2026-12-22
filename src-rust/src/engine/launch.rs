@@ -60,6 +60,7 @@ impl Run<'_> {
             ..Default::default()
         };
         frame.clocks.decision = plan_ms;
+        frame.clocks.planning = plan_ms;
         if let Some(source) = origin_frame {
             frame.window = source.window.clone();
             frame.clocks.ax_scan = source.clocks.ax_scan;
@@ -316,6 +317,17 @@ impl Run<'_> {
                 title: info.title.clone(),
                 ..Default::default()
             }) {
+                if !web && display.is_none() && self.mode.bypasses_review(self.origin) {
+                    // The OS confirmed the requested app. Its current tab is
+                    // unrelated to the launch and must not enter the receipt.
+                    observed = Some(crate::platform::LaunchInfo {
+                        pid: info.pid,
+                        app: info.app,
+                        ..Default::default()
+                    });
+                    verified = true;
+                    break;
+                }
                 bail!("Private window excluded. I won’t inspect or repeat the launch.");
             }
             verified = !web

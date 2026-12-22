@@ -123,10 +123,14 @@ impl Connections {
                 );
                 match field {
                     "vessel" => match arg("choice")? {
-                        "codex" | "astra_fast" | "sol_ultrafast" => {
+                        "codex" | "astra_fast" | "sol_ultrafast" | "terra_fast"
+                        | "terra_standard" | "sol_fast" => {
                             p.vessel = Vessel::Codex;
                             p.codex_preset = match arg("choice")? {
                                 "astra_fast" => settings::CodexPreset::AstraFast,
+                                "terra_fast" => settings::CodexPreset::TerraFast,
+                                "terra_standard" => settings::CodexPreset::TerraStandard,
+                                "sol_fast" => settings::CodexPreset::SolFast,
                                 "sol_ultrafast" => settings::CodexPreset::SolUltrafast,
                                 _ => settings::CodexPreset::Standard,
                             };

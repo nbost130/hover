@@ -126,6 +126,8 @@ pub struct Frame {
     pub source: String,
     pub clocks: Clocks,
     pub restricted: bool,
+    #[serde(skip)]
+    pub offscreen_password: bool,
     /// Native content boundary used locally to separate toolbar and document labels.
     #[serde(skip)]
     pub document: Option<Rect>,
@@ -794,6 +796,12 @@ pub struct Clocks {
     pub capture: f64,
     pub ax_scan: f64,
     pub decision: f64,
+    /// Wall time to choose a move, including any concurrent target suggestion.
+    pub planning: f64,
+    /// Additional time to resolve the exact target after choosing a move.
+    pub selection: f64,
+    /// Time awaiting resume or approval, excluded from decision.
+    pub paused: f64,
     pub safety: f64,
     pub dispatch: f64,
     pub feedback: f64,

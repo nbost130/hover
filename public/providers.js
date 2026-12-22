@@ -97,6 +97,8 @@ export const providerForm = () => `<div class="group planner-settings">
 <div class="group subscriptions">
   <div class="panel-head"><h2>Subscriptions</h2>${icon('fingerprint')}</div>
   <div id="account-rows">${accounts.map(account).join('')}</div>
+  ${sw('subscription_routing', 'Route tasks across subscriptions', 'With Claude CLI model sonnet (Low effort) or Terra Fast selected, use Sol Fast for multi-step desktop planning and Terra Standard for background work. Codex may receive screen context.')}
+  ${sw('credit_routing', 'Use verified API credits first', 'With subscription routing enabled, try OpenAI for interactive requests and Claude for desktop planning. Each verified account has a local $90 limit over 31 days. Other apps and manually selected APIs are outside this limit. Keep auto-recharge off and use grant-only accounts.')}
   <p class="hint account-tip">Add a profile to keep work and personal sign-ins separate.</p>
   <div id="token-source" hidden>${sw('claude_use_token', 'Use Claude OAuth token', 'Use the token in your home configuration instead of the selected CLI profile.')}</div>
   <p id="subscriptions-off" class="hint" hidden>Cloud accounts are paused. Turn off Device only and save to reconnect.</p>
@@ -183,7 +185,7 @@ export function providerPanel({ current, send, notify, values, changed, probe, p
     $('#planner-key').hidden = !['gemini', 'carbon', 'openai', 'anthropic', 'local'].includes(chosen)
     const fast = chosen === 'codex' && $('#codex_preset').value !== 'standard'
     $('#codex_model').closest('label').hidden = fast
-    $('#speed-hint').hidden = !fast
+    $('#speed-hint').hidden = !fast || $('#codex_preset').value === 'terra_standard'
     $('[data-action="models"]').hidden =
       fast || !['local', 'compatible', 'openai', 'anthropic', 'codex'].includes(chosen)
     for (const name of ['local', 'compatible'])

@@ -20,6 +20,7 @@ use tokio_tungstenite::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+pub(crate) mod approval;
 pub mod catalog;
 mod duplex;
 mod realtime;
@@ -390,7 +391,87 @@ async fn connect(
 ) -> Result<
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
 > {
-    handshake(keys, setup(voice, locale, which, resume)).await
+    let payload = setup(voice, locale, which, resume);
+    if resume.is_some() {
+        return handshake(keys, payload).await;
+    }
+    retry_open(|| handshake(keys, payload.clone())).await
+}
+
+#[derive(Debug)]
+struct RetryableSetup(String);
+impl std::fmt::Display for RetryableSetup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for RetryableSetup {}
+
+// Only before setupComplete. The caller's 16-second deadline and stop
+// token cover both attempts. Never replay audio, tool calls or a resume.
+async fn retry_open<T, F: std::future::Future<Output = Result<T>>>(
+    mut start: impl FnMut() -> F,
+) -> Result<T> {
+    match start().await {
+        Err(error) if error.is::<RetryableSetup>() => {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            start().await
+        }
+        result => result,
+    }
+}
+
+const LIMIT: &str =
+    "Google quota or rate limit reached. Check the project's Gemini API limits and billing.";
+const SERVICE_ERROR: &str = "Google reported a service error";
+
+// Never echo upstream response text. It can contain keys or project IDs.
+fn setup_problem(reason: &str) -> &'static str {
+    let reason = reason.to_ascii_lowercase();
+    for (words, message) in [
+        (
+            &[
+                "quota",
+                "resource_exhausted",
+                "rate limit",
+                "too many requests",
+            ][..],
+            LIMIT,
+        ),
+        (
+            &["billing", "payment", "balance"],
+            "Check Google API billing",
+        ),
+        (
+            &["api key", "api_key", "unauthenticated", "permission_denied"],
+            "Check Google API key and access",
+        ),
+        (
+            &[
+                "not found",
+                "not supported",
+                "unsupported",
+                "invalid argument",
+                "invalid_argument",
+            ],
+            "Google rejected the model or session settings",
+        ),
+        (
+            &[
+                "unavailable",
+                "overloaded",
+                "internal error",
+                "internal server",
+                "capacity",
+            ],
+            SERVICE_ERROR,
+        ),
+    ] {
+        if words.iter().any(|w| reason.contains(w)) {
+            return message;
+        }
+    }
+    "Google did not provide a recognized cause"
 }
 
 async fn handshake(
@@ -409,10 +490,17 @@ async fn handshake(
     while let Some(frame) = ws.next().await {
         let message = frame.context("Gemini Live rejected the configuration")?;
         if let Message::Close(close) = message {
-            bail!(
-                "Gemini Live closed during setup ({})",
-                close.map(|v| u16::from(v.code)).unwrap_or_default()
-            )
+            let reason = close.as_ref().map_or("", |v| v.reason.as_str());
+            let code = close
+                .as_ref()
+                .map(|v| u16::from(v.code))
+                .unwrap_or_default();
+            let cause = setup_problem(reason);
+            let message = format!("Gemini Live closed during setup ({code}). {cause}");
+            if code == 1011 && matches!(cause, LIMIT | SERVICE_ERROR) {
+                return Err(RetryableSetup(message).into());
+            }
+            bail!(message)
         }
         if !message.is_text() && !message.is_binary() {
             continue;
@@ -421,8 +509,11 @@ async fn handshake(
         if reply.get("setupComplete").is_some() {
             return Ok(ws);
         }
-        if reply.get("error").is_some() {
-            bail!("Gemini Live setup failed")
+        if let Some(error) = reply.get("error") {
+            bail!(
+                "Gemini Live setup failed. {}",
+                setup_problem(&error.to_string())
+            )
         }
     }
     bail!("Voice session ended")
@@ -1015,6 +1106,7 @@ impl Voice {
                         .context("Call was cancelled")?;
                     call.send = Some(tx);
                     call.audio = Some(audio_tx);
+                    call.chat.lock().unwrap().gemini_session = Some(id.to_owned());
                     call.ready = true;
                 }
                 let session = id.to_owned();
@@ -1022,6 +1114,7 @@ impl Voice {
                 tokio::spawn(async move {
                     let stream = async {
                         let mut checkpoint = Continuation::default();
+                        let mut approval = approval::Capture::default();
                         let started = tokio::time::Instant::now();
                         let mut last_activity = started;
                         let mut keepalive = tokio::time::interval(VOICE_PING_INTERVAL);
@@ -1094,6 +1187,7 @@ impl Voice {
                                         }
                                         for part in sc["modelTurn"]["parts"].as_array().into_iter().flatten() {
                                             if let Some(data) = part["inlineData"]["data"].as_str() {
+                                                if rt.voice_review(&session).is_some() { continue; }
                                                 rt.event("voice", json!({"type":"audio","data":data,"id":session}));
                                             }
                                         }
@@ -1107,6 +1201,18 @@ impl Voice {
                                     }
                                 }
                                 Some(body) = audio_rx.recv() => {
+                                    if let Some(nonce) = rt.voice_review(&session) {
+                                        if approval.start(&nonce) {
+                                            // Drop any audio queued before this card appeared.
+                                            let queued = audio_rx.len();
+                                            for _ in 0..queued { let _ = audio_rx.try_recv(); }
+                                            rt.event("voice", json!({"type":"interrupt","id":session}));
+                                        } else if let Some(pcm) = body["realtimeInput"]["audio"]["data"].as_str() {
+                                            approval.feed(pcm, &rt, &session, &life);
+                                        }
+                                        continue;
+                                    }
+                                    approval.reset();
                                     timeout(VOICE_WRITE_TIMEOUT, writer.send(Message::Text(body.to_string().into())))
                                         .await
                                         .context("Voice audio send timed out")??;
@@ -1138,6 +1244,50 @@ impl Voice {
 mod tests {
     use super::*;
     use crate::{engine::Network, platform::Native, settings::Prefs};
+    #[test]
+    fn setup_errors_only_expose_fixed_categories() {
+        assert_eq!(
+            setup_problem("Quota exceeded for project private-id"),
+            LIMIT
+        );
+        assert_eq!(setup_problem("Internal error encountered."), SERVICE_ERROR);
+        assert!(!setup_problem("private-id").contains("private-id"));
+    }
+    #[tokio::test]
+    async fn setup_retries_once_only_for_transient_closures() {
+        for transient in [true, false] {
+            let mut calls = 0;
+            let result: Result<()> = retry_open(|| {
+                calls += 1;
+                let error = if transient {
+                    anyhow::Error::new(RetryableSetup(LIMIT.into()))
+                } else {
+                    anyhow::anyhow!("invalid key")
+                };
+                std::future::ready(Err(error))
+            })
+            .await;
+            assert!(result.is_err());
+            assert_eq!(calls, if transient { 2 } else { 1 });
+        }
+    }
+    #[tokio::test]
+    #[ignore = "live Gemini setup only, uses saved Google key"]
+    async fn probe_gemini_setup() -> Result<()> {
+        let keys = Keys::google_test_key();
+        let which = if std::env::var_os("HOVER_PROBE_GEMINI4").is_some() {
+            Speech::Gemini4
+        } else {
+            Speech::Gemini
+        };
+        let mut payload = setup("Aoede", "", which, None);
+        if std::env::var_os("HOVER_PROBE_MINIMAL").is_some() {
+            payload = json!({"setup":{"model":payload["setup"]["model"],"generationConfig":{"responseModalities":["AUDIO"]}}});
+        }
+        let mut ws = timeout(Duration::from_secs(16), handshake(&keys, payload)).await??;
+        ws.close(None).await?;
+        Ok(())
+    }
     #[test]
     fn every_failure_reaches_the_voice_agent_with_its_reason_and_no_secret() {
         let redactor = crate::guard::Redactor::new(vec!["fixture-secret-000".into()]);

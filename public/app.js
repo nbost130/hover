@@ -674,7 +674,13 @@ function renderStatus() {
     const mode = modeName(state.mode)
     const v = state.prefs.vessel
     const model = $('.quick-model')
-    const preset = { astra_fast: ['Astra', 'Fast'], sol_ultrafast: ['Sol', 'Ultra'] }[
+    const preset = {
+      astra_fast: ['Astra', 'Fast'],
+      terra_standard: ['Terra', 'Standard'],
+      terra_fast: ['Terra', 'Fast'],
+      sol_fast: ['Sol', 'Fast'],
+      sol_ultrafast: ['Sol', 'Ultra'],
+    }[
       executionChoice(state.prefs)
     ]
     const title = state.executor || providers[v]
@@ -739,7 +745,6 @@ function renderStatus() {
     ui.callState(live)
     $('#setup').hidden = !!state.prefs.onboarded || !!live || status !== 'idle'
     $('#vessel').disabled = !!state.prefs.local_only || !!live || status !== 'idle'
-    const duplex = state.prefs.voice === 'duplex'
     const fish = ['fish', 'fish_realtime'].includes(state.prefs.voice)
     $('#mode-hint').textContent =
       status === 'paused'
@@ -752,7 +757,7 @@ function renderStatus() {
               ? 'Unmute to keep talking or end the call.'
               : live && fish
                 ? 'Talk naturally. You can interrupt Fish Audio at any time.'
-                : live && duplex
+                : live && googleVoice(state.prefs.voice)
                   ? 'You can speak while Gemini replies.'
                   : modeHints[state.mode]
     $('#model-state').textContent = state.prefs.screen

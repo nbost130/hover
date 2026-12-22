@@ -74,6 +74,7 @@ impl Trace {
             "decision_input_tokens": total("decision", |e| e.input_tokens as f64) as u64,
             "decision_usd": (total("decision", |e| e.usd) * 1e7).round() / 1e7,
             "decision_for": purposes("decision"),
+            "decision_retries": purposes("retry"),
             "executor_calls": events.iter().filter(|e| e.kind == "executor").count(),
             "executor_ms": (total("executor", |e| e.ms) * 10.).round() / 10.,
             "executor_for": purposes("executor"),

@@ -282,6 +282,7 @@ pub(crate) fn approval_timeout(card: &str, why: &str) -> String {
 pub type Sink = Arc<dyn Fn(&str, Value) + Sync + Send>;
 pub const REVIEW_TTL: u64 = 45;
 struct Pending {
+    voice_session: Option<String>,
     card: Review,
     ticket: u64,
     created: Instant,
@@ -302,6 +303,18 @@ enum DirectTool<'a> {
         display: u32,
     },
 }
+// Cancellation may drop a pending review before its receiver wakes up.
+struct PauseTimer<'a>(&'a std::sync::atomic::AtomicU64, Instant);
+impl Drop for PauseTimer<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(
+            self.1.elapsed().as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+tokio::task_local! { static LOCAL_YOLO: bool; }
+
 struct Run<'a> {
     id: String,
     ticket: u64,
@@ -309,9 +322,12 @@ struct Run<'a> {
     origin: Origin,
     engine: &'a Runtime,
     via: String,
+    planner_override: Option<String>,
     seq: usize,
     step: usize,
     tick: Option<Instant>,
+    // Pauses since the last journal entry, including waits on turns that stop.
+    paused_us: std::sync::atomic::AtomicU64,
     began: Instant,
     display: Option<platform::Display>,
     planning: PlanningContext,
@@ -1252,7 +1268,7 @@ impl Brain for Network {
             }
             Err(_) => {
                 // The execution model stands in, marked so the guard asks for
-                // review in Safety mode and refuses in a mode that skips review.
+                // review unless the user chose local YOLO.
                 let mut pick = crate::trace::labelled(
                     "target fallback",
                     providers::pick(c.http, c.k, c.p, f, s, prev),
@@ -1275,6 +1291,8 @@ struct PendingBrowser {
 // Only redacted, bounded user-facing text from this chat reaches models.
 #[derive(Default)]
 pub(crate) struct Chat {
+    pub(crate) gemini_session: Option<String>,
+    approved_readings: VecDeque<String>,
     turns: VecDeque<Value>,
     browser_tabs: Option<post_tabs::Batch>,
     pending_browser: Option<PendingBrowser>,
@@ -1292,6 +1310,23 @@ pub(crate) struct Chat {
     resume: Option<agent::Progress>,
 }
 impl Chat {
+    fn reading_key(&self, window: &WindowInfo, text: &str) -> Option<String> {
+        self.gemini_session.as_ref()?;
+        (window.pid != 0 && window.id != 0)
+            .then(|| crate::model::signature((window.pid, window.id, &window.app, text)))
+    }
+    fn remember_reading(&mut self, window: &WindowInfo, text: &str) {
+        if let Some(key) = self.reading_key(window, text) {
+            if self.approved_readings.len() >= 128 {
+                self.approved_readings.pop_front();
+            }
+            self.approved_readings.push_back(key);
+        }
+    }
+    fn approved_reading(&self, window: &WindowInfo, text: &str) -> bool {
+        self.reading_key(window, text)
+            .is_some_and(|key| self.approved_readings.contains(&key))
+    }
     /// How long after something was sent the same thing counts as a repeat.
     const REPEAT: Duration = Duration::from_secs(600);
     /// The voice model can call again within a moment of a failure. A person
@@ -1573,7 +1608,14 @@ impl Runtime {
             .as_ref()
             .map(|p| p.card.clone())
     }
-    // This method has no tool or network route. Only the local confirmation window may answer.
+    pub(crate) fn voice_review(&self, session: &str) -> Option<String> {
+        let pending = self.pending.lock().unwrap();
+        let item = pending.as_ref()?;
+        (item.voice_session.as_deref() == Some(session)
+            && item.created.elapsed().as_secs() < REVIEW_TTL)
+            .then(|| item.card.nonce.clone())
+    }
+    // Local confirmation window or a local microphone answer to a reading card.
     pub fn respond(&self, nonce: &str, allow: bool) -> Result<()> {
         let mut pending = self.pending.lock().unwrap();
         let item = pending.as_ref().context("No pending action")?;
@@ -1649,7 +1691,11 @@ impl Runtime {
                 "The selected application is no longer in front"
             );
         }
-        self.keys.read().unwrap().redactor.inspect_fields(&mut f);
+        self.keys
+            .read()
+            .unwrap()
+            .redactor
+            .inspect_run_fields(&mut f, LOCAL_YOLO.try_with(|v| *v).unwrap_or(false));
         if let Some((when, title)) = self.web_alert.lock().unwrap().as_ref() {
             if when.elapsed().as_secs() < 90
                 && f.window
@@ -1797,7 +1843,7 @@ impl Runtime {
     }
     /// A question asked outside a task still needs a ticket to show an approval
     /// card. It ends as soon as the returned value is dropped.
-    fn reader(&self) -> Result<Run<'_>> {
+    fn reader<'a>(&'a self, chat: Option<&'a Mutex<Chat>>) -> Result<Run<'a>> {
         let mode = *self.mode.lock().unwrap();
         let mut active = self.active.lock().unwrap();
         ensure!(active.is_none(), "The previous task is still closing");
@@ -1815,13 +1861,15 @@ impl Runtime {
             mode,
             origin: Origin::Voice,
             via: "Direct · Hover".into(),
+            planner_override: None,
             seq: 0,
             step: 0,
             tick: None,
+            paused_us: Default::default(),
             began: Instant::now(),
             display: None,
             planning: PlanningContext::default(),
-            chat: None,
+            chat,
             workflow_steps: Vec::new(),
             workflow_uncertain: false,
             workflow_parent: None,
@@ -1865,7 +1913,7 @@ impl Runtime {
         if let Some(job) = job {
             f = job.clear_screen(f).await?;
         } else if guard::injection_region(&f).is_some() {
-            f = reader.insert(self.reader()?).clear_screen(f).await?;
+            f = reader.insert(self.reader(chat)?).clear_screen(f).await?;
         }
         if let Some(scope) = chat {
             let observed = match &display {
@@ -2180,7 +2228,7 @@ impl Runtime {
             && thread_prompt.is_none()
             && close_tabs.is_none()
             && post_tabs::unresolved_tab_follow_up(goal);
-        let (ticket, mode, p) = {
+        let (ticket, mode, mut p) = {
             let mode = self.mode.lock().unwrap();
             let mut recent = self.recent.lock().unwrap();
             ensure!(!recent.contains(&id), "Duplicate request");
@@ -2202,6 +2250,11 @@ impl Runtime {
             *active = Some(t);
             (t, *mode, self.preferences())
         };
+        if mode == Mode::Background && origin != Origin::Mcp && thread_prompt.is_none() {
+            if let Some(background) = p.routed_codex(crate::settings::CodexPreset::TerraStandard) {
+                p = background;
+            }
+        }
         if origin != Origin::Mcp
             && !workflow_control
             && post_tabs.is_none()
@@ -2235,9 +2288,11 @@ impl Runtime {
             mode,
             origin,
             via: "Direct · Hover".into(),
+            planner_override: None,
             seq: 0,
             step: 0,
             tick: None,
+            paused_us: Default::default(),
             began: Instant::now(),
             display: None,
             planning,
@@ -2326,7 +2381,8 @@ impl Runtime {
             },
         );
         // Boxed: this future is large and would otherwise sit on the caller's stack.
-        let mut output = crate::trace::scope(trace.clone(), Box::pin(async { tokio::select! {biased;
+        let credit = providers::credits::route(&p, mode, origin);
+        let mut output = LOCAL_YOLO.scope(mode.bypasses_review(origin),providers::credits::scope(credit, crate::trace::scope(trace.clone(), Box::pin(async { tokio::select! {biased;
             _=self.cancelled(ticket)=>Err(anyhow::anyhow!("Stopped")),
             result=async {
                 if let Some(u) = understood.as_ref().filter(|u| u.canonical.is_some()) {
@@ -2365,14 +2421,21 @@ impl Runtime {
                     job.process(&ctx,goal,navigation,ordered,post_tabs,grok_prompt.as_deref()).await
                 }
             }=>result
-        }})).await;
+        }})))).await;
         // The badge reports the models that actually answered, not the ones
         // that were configured.
         let record = trace.summary();
         let decided = record["decision_calls"].as_u64().unwrap_or(0) > 0;
         let planned = record["executor_calls"].as_u64().unwrap_or(0) > 0;
-        let executor = p.executor();
-        if job.via.starts_with("Decision 2") || job.via == executor {
+        let configured = job.planner_override.take().unwrap_or_else(|| p.executor());
+        let executor = trace
+            .events()
+            .into_iter()
+            .rev()
+            .find(|e| e.kind == "provider")
+            .map(|e| e.purpose)
+            .unwrap_or_else(|| configured.clone());
+        if job.via.starts_with("Decision 2") || job.via == configured || job.via == executor {
             job.via = match (decided, planned) {
                 (true, true) => format!("Decision 2 + {executor}"),
                 (true, false) => "Decision 2 · Google API".into(),
@@ -2404,10 +2467,19 @@ impl Runtime {
             }
         }
         if let Err(e) = &output {
+            // Voice turns have no saved conversation trace. Preserve only the
+            // selector's classified failure, never its request or response.
+            let events = trace.events();
+            let reason = events
+                .iter()
+                .rev()
+                .find(|event| event.kind == "fallback" && event.purpose == "target")
+                .map(|event| format!("Decision 2 target fallback: {}", event.note))
+                .unwrap_or_default();
             job.log(
                 "stopped",
                 &k.redactor.display(&e.to_string()),
-                "",
+                &reason,
                 None,
                 None,
                 None,
@@ -2723,6 +2795,8 @@ impl Run<'_> {
         rect: Option<Rect>,
     ) -> Result<()> {
         self.seq += 1;
+        let mut clocks = f.map(|v| v.clocks.clone()).unwrap_or_default();
+        clocks.paused = std::mem::take(self.paused_us.get_mut()) as f64 / 1000.;
         let entry = Receipt {
             req_id: self.id.clone(),
             sequence: self.seq,
@@ -2739,7 +2813,7 @@ impl Run<'_> {
             phase: phase.into(),
             message: short(message, 220),
             reason: short(reason, 200),
-            clocks: f.map(|v| v.clocks.clone()).unwrap_or_default(),
+            clocks,
             pick: pick.cloned(),
             rect,
             source: f.map(|v| v.source.clone()).unwrap_or_default(),
@@ -2763,6 +2837,7 @@ impl Run<'_> {
             if self.engine.lock.state() != "paused" || !self.engine.lock.belongs(self.ticket) {
                 break;
             }
+            let _pause = PauseTimer(&self.paused_us, Instant::now());
             tokio::select! {
                 _ = lock_wait => {},
                 _ = rt_wait => {},
@@ -2826,6 +2901,23 @@ impl Run<'_> {
         let key = (f.window.pid, f.window.id);
         loop {
             let mut found = guard::suspicions(&f);
+            if let Some(chat) = self.chat.filter(|_| {
+                self.origin == Origin::Voice && !found.is_empty() && !f.cleared.redacted
+            }) {
+                let chat = chat.lock().unwrap();
+                found.retain(|s| {
+                    if chat.approved_reading(&f.window, &s.passage) {
+                        self.cleared
+                            .entry(key)
+                            .or_default()
+                            .passages
+                            .push(s.passage.clone());
+                        return false;
+                    }
+                    true
+                });
+                self.known(&mut f);
+            }
             if found.is_empty() {
                 break;
             }
@@ -2853,6 +2945,15 @@ impl Run<'_> {
             self.log("review", "Suspicious text found", &note, None, None, rect)?;
             self.vouch(&f.window, short(&list[0], 360), reason, details, 0.)
                 .await?;
+            if let Some(chat) = self
+                .chat
+                .filter(|_| self.origin == Origin::Voice && !f.cleared.redacted)
+            {
+                let mut chat = chat.lock().unwrap();
+                for s in &found {
+                    chat.remember_reading(&f.window, &s.passage);
+                }
+            }
             self.cleared
                 .entry(key)
                 .or_default()
@@ -2910,17 +3011,30 @@ impl Run<'_> {
         let label = format!("Keep reading {}?", short(&app, 40));
         self.ready().await?;
         let waiting = Instant::now();
-        self.review(Review {
-            nonce: Uuid::new_v4().to_string(),
-            req_id: self.id.clone(),
-            label,
-            context,
-            reason: reason.into(),
-            details,
-            probability,
-            rect: window.bounds,
-            expires: review_expiry(),
-        })
+        let voice_session = self
+            .chat
+            .filter(|_| self.origin == Origin::Voice)
+            .and_then(|c| c.lock().unwrap().gemini_session.clone())
+            .filter(|_| crate::voice::approval::available());
+        let reason = if voice_session.is_some() {
+            "Check the text. Say “Hover approve” or “Hover cancel”.".to_owned()
+        } else {
+            reason.to_owned()
+        };
+        self.review_inner(
+            Review {
+                nonce: Uuid::new_v4().to_string(),
+                req_id: self.id.clone(),
+                label,
+                context,
+                reason,
+                details,
+                probability,
+                rect: window.bounds,
+                expires: review_expiry(),
+            },
+            voice_session,
+        )
         .await?;
         if let Some(t) = self.tick.as_mut() {
             *t += waiting.elapsed()
@@ -2940,19 +3054,27 @@ impl Run<'_> {
         Ok(())
     }
     async fn review(&self, card: Review) -> Result<()> {
+        self.review_inner(card, None).await
+    }
+    async fn review_inner(&self, card: Review, voice_session: Option<String>) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         ensure!(
             self.engine.lock.reviewing(self.ticket),
             "Run paused or stopped"
         );
         *self.engine.pending.lock().unwrap() = Some(Pending {
+            voice_session,
             card: card.clone(),
             ticket: self.ticket,
             created: Instant::now(),
             answer: tx,
         });
         self.engine.event("review", json!(card));
-        let Ok(answer) = tokio::time::timeout(Duration::from_secs(REVIEW_TTL), rx).await else {
+        let response = {
+            let _pause = PauseTimer(&self.paused_us, Instant::now());
+            tokio::time::timeout(Duration::from_secs(REVIEW_TTL), rx).await
+        };
+        let Ok(answer) = response else {
             let label = self.engine.secrets().redactor.display(&card.label);
             let why = format!("got no answer in {REVIEW_TTL} seconds");
             bail!(approval_timeout(&label, &why));
@@ -3277,10 +3399,19 @@ impl Run<'_> {
             .map(|display| display.id);
             let pixels = c.p.pixels || c.p.thumbnails;
             let view = match engine.observe_on(pixels, preferred).await {
+                Err(e) if self.mode.bypasses_review(self.origin) && agent::excluded_view(&e) => {
+                    Err(e)
+                }
                 Err(_) if preferred.is_some() => engine.observe(pixels).await,
                 result => result,
             };
             match view {
+                Ok(frame)
+                    if self.mode.bypasses_review(self.origin)
+                        && (frame.restricted || guard::private_frame(&frame)) =>
+                {
+                    None
+                }
                 Ok(frame) => Some(self.check_agent_frame(frame).await?),
                 Err(_) => None,
             }
@@ -3557,6 +3688,7 @@ impl Run<'_> {
                     .choose(c, &f, s, previous.as_deref(), false)
                     .await?;
                 f.clocks.decision = elapsed(now);
+                f.clocks.selection = f.clocks.decision;
                 if guard::suspect(&pick, &f) {
                     self.clear_score(&f.window, pick.injection).await?;
                     self.known(&mut f);
@@ -3596,6 +3728,7 @@ impl Run<'_> {
                     second.usage = pick.usage;
                     pick = second;
                     f.clocks.decision += elapsed(now);
+                    f.clocks.selection = f.clocks.decision;
                     if guard::suspect(&pick, &f) {
                         self.clear_score(&f.window, pick.injection).await?;
                         self.known(&mut f);
@@ -3998,6 +4131,76 @@ impl Run<'_> {
 #[cfg(test)]
 mod asset_tests {
     use super::*;
+    #[tokio::test]
+    async fn voice_answers_target_only_the_current_reading_card() {
+        let temp = tempfile::tempdir().unwrap();
+        let rt = Runtime::new(
+            temp.path().into(),
+            Arc::new(platform::Native),
+            Keys::default(),
+            Prefs::default(),
+            Arc::new(Network),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+        let chat = Mutex::new(Chat {
+            gemini_session: Some("call".into()),
+            ..Default::default()
+        });
+        let mut run = rt.reader(Some(&chat)).unwrap();
+        let window = WindowInfo::default();
+        let (result, mut old) = tokio::join!(
+            run.vouch(&window, "sample".into(), "check", String::new(), 0.),
+            async {
+                tokio::task::yield_now().await;
+                let card = rt.card().unwrap();
+                assert_eq!(rt.voice_review("other"), None);
+                assert_eq!(
+                    rt.voice_review("call").is_some(),
+                    crate::voice::approval::available()
+                );
+                rt.respond(&card.nonce, true).unwrap();
+                card
+            }
+        );
+        result.unwrap();
+        assert_eq!(rt.voice_review("call"), None);
+        let stale = old.nonce.clone();
+        old.nonce = "action".into();
+        old.label = "Send".into();
+        let (result, ()) = tokio::join!(run.review(old), async {
+            tokio::task::yield_now().await;
+            assert_eq!(rt.voice_review("call"), None);
+            assert!(rt.respond(&stale, true).is_err());
+            rt.respond("action", false).unwrap();
+        });
+        assert!(result.is_err());
+    }
+    #[test]
+    fn readings_are_bound_to_one_call_window_and_passage() {
+        let mut chat = Chat::default();
+        let mut window = WindowInfo {
+            pid: 1,
+            id: 2,
+            ..Default::default()
+        };
+        chat.remember_reading(&window, "one");
+        chat.gemini_session = Some("call".into());
+        assert!(!chat.approved_reading(&window, "one"));
+        chat.remember_reading(&window, "one");
+        assert!(chat.approved_reading(&window, "one"));
+        assert!(!chat.approved_reading(&window, "two"));
+        let next = Chat {
+            gemini_session: Some("next".into()),
+            ..Default::default()
+        };
+        assert!(!next.approved_reading(&window, "one"));
+        window.id += 1;
+        assert!(!chat.approved_reading(&window, "one"));
+        window.id = 0;
+        chat.remember_reading(&window, "one");
+        assert!(!chat.approved_reading(&window, "one"));
+    }
     #[test]
     fn a_click_that_worked_may_be_repeated_once_the_user_speaks() {
         let mut chat = Chat::default();

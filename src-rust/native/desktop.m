@@ -1293,6 +1293,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
         BOOL draft = NO;
         int count = 0;
         BOOL secure = NO;
+        BOOL offscreenPassword = NO;
         BOOL changed = NO;
         // Sidebars and lists often leave a row unnamed and put its name in a
         // text inside it. Without a name the row could not be chosen at all.
@@ -1323,13 +1324,20 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             }
             NSString *role = validText(v[0]);
             BOOL password = [validText(v[1]) isEqualToString:@"AXSecureTextField"];
+            CGRect r = boundsOf(v[5], v[6]);
+            BOOL visible = CGRectIntersectsRect(bounds, r);
             if (password) {
-                secure = YES;
+                // Unknown geometry is not proof that a field is offscreen.
+                CGPoint position;
+                if (!visible && !CGRectIsEmpty(r) &&
+                    CFGetTypeID((__bridge CFTypeRef)v[5]) == AXValueGetTypeID() &&
+                    AXValueGetValue((__bridge AXValueRef)v[5], kAXValueCGPointType, &position))
+                    offscreenPassword = YES;
+                else
+                    secure = YES;
                 continue;
             }
             BOOL editable = [fields containsObject:role];
-            CGRect r = boundsOf(v[5], v[6]);
-            BOOL visible = CGRectIntersectsRect(bounds, r);
             NSString *valText = validText(v[4]);
             // Values are inspected locally for secrets and never enter the model index.
             if (editable && visible && valText.length) {
@@ -1484,6 +1492,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             @"spans" : spans,
             @"values" : values,
             @"secure" : @(secure),
+            @"offscreen_password" : @(offscreenPassword),
             @"changed" : @(changed),
             @"partial" : (stack.count || targets.count >= 240 || spans.count >= 800) ? @YES : @NO
         });

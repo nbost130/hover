@@ -236,6 +236,26 @@ impl<'a> Target<'a> {
         }
         self.post(http, path, body).await
     }
+    // Exactly one POST per reservation. Settle usage even if decoding fails.
+    pub(crate) async fn credit_request(
+        &self,
+        http: &Client,
+        text: &str,
+        image: Option<&str>,
+        structured: bool,
+    ) -> Result<(Result<String>, Value)> {
+        let (path, mut body) = self.encode(text, image, structured);
+        if self.protocol == Protocol::Responses {
+            body["service_tier"] = json!("default");
+        }
+        let req = self.authorize(self.client(http).post(format!("{}/{path}", self.base)));
+        let data = request(
+            req.timeout(Duration::from_secs(8)).json(&body),
+            "Credit API",
+        )
+        .await?;
+        Ok((self.protocol.decode(&data), data["usage"].clone()))
+    }
     async fn post(&self, http: &Client, path: &str, body: Value) -> Result<String> {
         let req = self.authorize(self.client(http).post(format!("{}/{path}", self.base)));
         let data = request(

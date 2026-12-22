@@ -143,6 +143,8 @@ On macOS, you can interrupt Hover even in the middle of a voice call.
 
 **Before a sensitive action**, Safety mode gives you 45 seconds to approve or cancel. That includes sending, buying, deleting and changing access. YOLO mode skips the card for your own requests. Desktop actions from MCP clients still require approval, unless you opt in to [skipping routine client approvals in YOLO](INTEGRATIONS.md#skip-routine-approvals-in-yolo).
 
+During a **Gemini Live** call, a **Keep reading?** card can accept “Hover approve” or “Hover cancel” when it shows that hint. Hover uses local Whisper for the reply and pauses Gemini audio during the card. Anyone within earshot of the microphone could answer. Hover remembers the same approved passage in the same window for that call only. Action cards still require a click.
+
 <p align="center">
   <img src="docs/img/approval-card.png" width="420" alt="Sample transfer review showing the amount, reason, Cancel button and Approve once button.">
 </p>
@@ -216,7 +218,7 @@ Subscription modes run each vendor's own command line tool on your machine under
 | Fish Audio Live 3 | Full duplex: it listens while it speaks | `FISH_API_KEY` and a private Fish Agent, created from Connections |
 | Gemini Live Duplex 1 | Full duplex | `GOOGLE_API_KEY` |
 | Fish Audio Realtime | Streaming, the service handles interruptions | `FISH_API_KEY` only |
-| Gemini Live 1, Gemini 4 Live | Half duplex in Hover: the microphone pauses while a reply plays. Press Space to interrupt | `GOOGLE_API_KEY` |
+| Gemini Live 1, Gemini 4 Live | Speak to interrupt a reply, or press Space in Hover to silence it. Use headphones if speaker audio triggers interruptions. | `GOOGLE_API_KEY` |
 | Text only | No voice | Nothing |
 
 How quickly a Fish Live 3 agent lets you interrupt depends on that agent's own settings in your Fish account (interruption sensitivity, backchannel, speaking speed). A new agent uses Fish's defaults. Use headphones for the best turn-taking: on speakers the service can hear itself.

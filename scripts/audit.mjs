@@ -301,7 +301,7 @@ const fixtures = (opts = 'light') => {
       if (op === 'select_model') {
         if (data.expected !== state.settings_id || !['vessel', 'voice', 'model'].includes(data.field))
           throw Error('Invalid choice')
-        if(data.field ==='vessel' && ['astra_fast','sol_ultrafast','codex'].includes(data.choice)){
+        if(data.field ==='vessel' && ['astra_fast','sol_ultrafast','sol_fast','terra_fast','terra_standard','codex'].includes(data.choice)){
           state.prefs.vessel='codex'
           state.prefs.codex_preset=data.choice==='codex'?'standard':data.choice
         } else {

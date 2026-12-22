@@ -3,7 +3,6 @@ import { speechAnalyser } from './speech-spectrum.js'
 export { LEAD, FADE, pcm } from './playout.js'
 export const WARM_MS = 1200
 export const TRANSIENT_MS = 300
-export const echoSafe = (elapsed, playing) => elapsed >= TRANSIENT_MS && !playing
 // Keep a bounded lead-in while Live negotiates. At 20 ms per packet this
 // fits the native queue with room for live input, tools and control events.
 export class LiveInput {
@@ -62,6 +61,8 @@ export class Conversation {
     this.muted = muted
     const epoch = ++this.epoch
     const realtime = prefs.voice === 'fish_realtime'
+    this.geminiLive = ['gemini', 'gemini4'].includes(prefs.voice)
+    this.replyInFlight = this.skipReply = false
     this.update('Calibrating microphone')
     try {
       const useInterface = nativeMic && prefs.direct_mic === true && !prefs.mic
@@ -206,9 +207,8 @@ export class Conversation {
         const context = (this.context = this.direct?.context || new AudioContext())
         await Promise.all([context.audioWorklet.addModule('./input-worklet.js'), context.resume()])
         if (epoch !== this.epoch) return
-        // Standard Gemini waits for playback even on a direct input. A
-        // loud monitor can trigger a false interruption on its first word.
-        // Duplex and Fish keep their independent barge-in paths.
+        // Gemini needs live mic packets during playback to detect interruptions.
+        // Browser echo cancellation or the direct-input leveler handles spill.
         this.player = new Player(context, realtime, this.direct?.leveler)
         const source =
           this.direct?.leveler && this.direct.context === context
@@ -224,9 +224,9 @@ export class Conversation {
           })
         }))
         node.port.onmessage = ({ data }) => {
-          if (epoch !== this.epoch || this.muted || this.workflowReceipt) return
+          if (epoch !== this.epoch || this.muted || (this.workflowReceipt && !this.geminiLive)) return
           const elapsed = performance.now() - warmAt
-          if (!echoSafe(elapsed, !realtime && this.player.active())) return
+          if (elapsed < TRANSIENT_MS) return
           this.level = Math.min(1, Math.sqrt(data.reduce((sum, n) => sum + n * n, 0) / data.length) / 6000)
           stream.frame(data)
           if (!this.ready && stream.connected && elapsed >= (realtime ? TRANSIENT_MS : WARM_MS)) {
@@ -406,6 +406,8 @@ export class Conversation {
           )
         break
       case 'audio':
+        if (this.skipReply) break
+        if (this.geminiLive) this.replyInFlight = true
         if (this.player && !this.workflowReceipt) {
           this.player.push(e.data)
           if (!this.muted) this.update('Speaking')
@@ -416,6 +418,7 @@ export class Conversation {
         this.playWorkflowReceipt(e)
         break
       case 'interrupt':
+        this.replyInFlight = this.skipReply = false
         this.cancelWorkflowReceipt()
         this.player?.stop()
         if (!this.muted) this.update('Listening')
@@ -424,6 +427,7 @@ export class Conversation {
         if (!this.interrupt()) this.toggleMute().catch(() => {})
         break
       case 'turn': {
+        this.replyInFlight = this.skipReply = false
         if (this.workflowReceipt) break
         // A provider can finish transmitting while the last sentence is
         // still audible. Signal the handoff when its last sample plays.
@@ -442,6 +446,14 @@ export class Conversation {
         this.update(e.message)
         break
       case 'text':
+        // A completed turn can still have seconds of queued playback. Gemini
+        // won't interrupt a turn it already considers finished.
+        if (this.geminiLive && !this.muted && e.role === 'user' && e.text?.trim() &&
+            (this.workflowReceipt || (!this.replyInFlight && this.player?.active()))) {
+          this.cancelWorkflowReceipt()
+          this.player?.stop()
+          this.update('Listening')
+        }
         if (e.final || e.segmentId)
           this.update(null, {
             id: this.id,
@@ -482,10 +494,11 @@ export class Conversation {
       this.fish.interrupt()
       return true
     }
-    if (this.player?.active()) {
+    if (this.player?.active() || (this.replyInFlight && !this.skipReply)) {
+      if (this.geminiLive) this.skipReply = this.replyInFlight
       this.player.stop()
       if (!this.muted) this.update('Listening')
-      this.send('voice_input', { id: this.id, kind: 'end', value: '' }).catch(() => {})
+      if (!this.geminiLive) this.send('voice_input', { id: this.id, kind: 'end', value: '' }).catch(() => {})
       return true
     }
     return false

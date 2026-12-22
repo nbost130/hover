@@ -257,6 +257,9 @@ pub enum CodexPreset {
     #[default]
     Standard,
     AstraFast,
+    TerraStandard,
+    TerraFast,
+    SolFast,
     SolUltrafast,
 }
 
@@ -265,6 +268,9 @@ impl CodexPreset {
         match self {
             Self::Standard => None,
             Self::AstraFast => Some(("gpt-6.3-astra", "fast")),
+            Self::TerraStandard => Some(("gpt-6.1-terra", "standard")),
+            Self::TerraFast => Some(("gpt-6.1-terra", "fast")),
+            Self::SolFast => Some(("gpt-6.2-sol", "fast")),
             Self::SolUltrafast => Some(("gpt-6.2-sol", "ultrafast")),
         }
     }
@@ -289,6 +295,8 @@ pub struct Prefs {
     pub claude_use_token: bool,
     pub codex_model: String,
     pub codex_preset: CodexPreset,
+    pub subscription_routing: bool,
+    pub credit_routing: bool,
     pub claude_model: String,
     pub openai_model: String,
     pub anthropic_model: String,
@@ -334,6 +342,8 @@ impl Default for Prefs {
             claude_use_token: false,
             codex_model: String::new(),
             codex_preset: CodexPreset::Standard,
+            subscription_routing: false,
+            credit_routing: false,
             claude_model: String::new(),
             openai_model: "gpt-4.1-mini".into(),
             anthropic_model: "claude-sonnet-4-6".into(),
@@ -364,10 +374,31 @@ impl Default for Prefs {
     }
 }
 impl Prefs {
+    pub(crate) fn routes_subscriptions(&self) -> bool {
+        self.subscription_routing
+            && !self.local_only
+            && match self.vessel {
+                Vessel::Claude => self.claude_model == "sonnet" && !self.claude_use_token,
+                Vessel::Codex => self.codex_preset == CodexPreset::TerraFast,
+                _ => false,
+            }
+    }
+
+    pub(crate) fn routed_codex(&self, preset: CodexPreset) -> Option<Self> {
+        self.routes_subscriptions().then(|| Self {
+            vessel: Vessel::Codex,
+            codex_preset: preset,
+            ..self.clone()
+        })
+    }
+
     pub fn executor(&self) -> String {
         let (name, model) = match self.vessel {
             Vessel::Gemini => return "Gemini 4 Neon · Google API".into(),
             Vessel::Carbon => return "Gemini 4 Carbon · Google API".into(),
+            Vessel::Claude if self.routes_subscriptions() => {
+                return "Sonnet · Low · Claude CLI".into()
+            }
             Vessel::Claude => ("Claude CLI", &self.claude_model),
             Vessel::Codex => {
                 if let Some((model, tier)) = self.codex_preset.model_and_tier() {
@@ -698,6 +729,56 @@ fn binds(raw: &str, base: &str, local: bool) -> bool {
             && api_base(raw, local, Protocol::Ollama).is_ok_and(|b| b == base))
 }
 impl Keys {
+    #[cfg(test)]
+    pub(crate) fn save_credit_key(name: &str, value: &str) -> Result<()> {
+        ensure!(
+            use_vault()
+                && matches!(name, "openai" | "anthropic")
+                && !value.is_empty()
+                && value.len() <= 2048
+                && !value.chars().any(char::is_whitespace),
+            "Invalid API key"
+        );
+        ensure!(vault::get(name).is_none(), "A key is already saved");
+        vault::set(name, value).map_err(|_| anyhow!("Could not save API key"))?;
+        ensure!(
+            vault::get(name).as_deref() == Some(value),
+            "Could not verify saved API key"
+        );
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn credit_keys() -> Self {
+        Self::saved_test_keys(&[
+            ("openai", "OPENAI_API_KEY"),
+            ("anthropic", "ANTHROPIC_API_KEY"),
+        ])
+    }
+    #[cfg(test)]
+    pub(crate) fn google_test_key() -> Self {
+        Self::saved_test_keys(&[("google", "GOOGLE_API_KEY"), ("google", "GEMINI_API_KEY")])
+    }
+    #[cfg(test)]
+    fn saved_test_keys(names: &[(&'static str, &str)]) -> Self {
+        let mut keys = Self::default();
+        let mut home = load_home_env();
+        for &(name, var) in names {
+            if keys.present(name) {
+                continue;
+            }
+            let stored = use_vault().then(|| vault::get(name)).flatten();
+            let source = if stored.is_some() { "vault" } else { "home" };
+            if let Some(key) = stored
+                .or_else(|| home.remove(var))
+                .filter(|s| !s.trim().is_empty())
+            {
+                Arc::make_mut(&mut keys.values).insert(name.into(), key);
+                Arc::make_mut(&mut keys.sources).insert(name, source);
+            }
+        }
+        keys.redactor = Redactor::new(keys.values.values().cloned().collect());
+        keys
+    }
     pub fn load(use_vault: bool) -> Self {
         let base = load_home_env()
             .get("LOCAL_BASE_URL")
