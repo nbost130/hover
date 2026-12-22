@@ -129,7 +129,7 @@ static void use(NSDictionary *focused, NSArray *windows) {
     fixtureApp = @{@"AXFocusedWindow": focused, @"AXWindows": windows};
 }
 static bool isPrivate(unsigned wid, CGRect at) {
-    return rd_window_private(1234, wid, at.origin.x, at.origin.y, at.size.width, at.size.height);
+    return rd_window_private(1234, wid, at.origin.x, at.origin.y, at.size.width, at.size.height) != 0;
 }
 static bool walk(NSArray *children) {
     return browserWindowIsPrivate((__bridge AXUIElementRef)window(1, place, @"AXStandardWindow", children));
@@ -156,6 +156,32 @@ static void checkPrivateWalk(void) {
     tick = 0.2;
     CHECK(walk(buttons(20)));
     tick = 0;
+}
+
+// A refusal says which it is: 1 for private, 2 for a check that did not finish.
+static void checkRefusalKind(void) {
+    NSDictionary *plain = ordinary(1), *hidden = incognito(2);
+    NSDictionary *opening = window(1, place, @"AXStandardWindow", @[]);
+    NSDictionary *busy = window(1, place, @"AXStandardWindow",
+                                @[@{@"AXRole": @"AXGroup", @"AXChildren": NSNull.null}]);
+    int (^kind)(unsigned) = ^(unsigned wid) {
+        return (int)rd_window_private(1234, wid, place.origin.x, place.origin.y, place.size.width, place.size.height);
+    };
+    use(plain, @[plain, hidden]);
+    CHECK(kind(1) == 0);
+    CHECK(kind(2) == 1);
+    use(opening, @[opening]);
+    CHECK(kind(1) == 2);
+    use(busy, @[busy]);
+    CHECK(kind(1) == 2);
+    fixtureApp = @{};
+    CHECK(kind(1) == 2);
+    // Among twins, a private one settles it. An unfinished one does not pass.
+    NSDictionary *unfinished = window(0, place, @"AXStandardWindow", @[]);
+    use(unfinished, @[unfinished, incognito(0)]);
+    CHECK(kind(7) == 1);
+    use(unfinished, @[unfinished, ordinary(0)]);
+    CHECK(kind(7) == 2);
 }
 
 static void checkAskedWindow(void) {
@@ -323,6 +349,7 @@ int main(void) {
                                      @selector(windowNumberAtPoint:belowWindowWithWindowNumber:)),
                                  (IMP)fixtureNumberAt);
         checkPrivateWalk();
+        checkRefusalKind();
         checkAskedWindow();
         checkWindowAction();
         checkWindowRead();

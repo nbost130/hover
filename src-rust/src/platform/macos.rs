@@ -1,5 +1,5 @@
 use super::*;
-use crate::guard::{incognito_shield_enabled, private_frame, private_window};
+use crate::guard::{incognito_shield_enabled, private_frame, private_window, UNCHECKED_WINDOW};
 use anyhow::{bail, Context};
 use serde::de::DeserializeOwned;
 use std::{
@@ -37,7 +37,7 @@ extern "C" {
     fn rd_close_window(pid: i32, wid: u32) -> bool;
     fn rd_hit(pid: i32, wid: u32, x: f64, y: f64) -> i32;
     fn rd_post_info(pid: i32) -> *mut c_char;
-    fn rd_window_private(pid: i32, wid: u32, x: f64, y: f64, w: f64, h: f64) -> bool;
+    fn rd_window_private(pid: i32, wid: u32, x: f64, y: f64, w: f64, h: f64) -> i32;
     fn rd_ax(
         pid: i32,
         wid: u32,
@@ -157,6 +157,15 @@ pub(crate) fn region() -> String {
 fn top() -> Result<WindowInfo> {
     decode(unsafe { rd_top() }).context("Focus a desktop window first")
 }
+/// What `rd_window_private` found: 0 is ordinary, 1 is private, and anything
+/// else is a check that did not finish.
+fn admit_window(verdict: i32) -> Result<()> {
+    match verdict {
+        0 => Ok(()),
+        1 => bail!("Incognito or private window excluded"),
+        _ => bail!(UNCHECKED_WINDOW),
+    }
+}
 #[derive(Default)]
 pub struct Native;
 impl Native {
@@ -211,22 +220,26 @@ impl Native {
             None => top(),
         };
         let win = selected()?;
-        if private_window(&win)
-            || (incognito_shield_enabled()
-                && crate::navigation::is_browser(&win.app)
-                && unsafe {
-                    rd_window_private(
-                        win.pid as i32,
-                        win.id as u32,
-                        win.bounds.x,
-                        win.bounds.y,
-                        win.bounds.w,
-                        win.bounds.h,
-                    )
-                })
-        {
+        let verdict = if private_window(&win) {
+            1
+        } else if incognito_shield_enabled() && crate::navigation::is_browser(&win.app) {
+            unsafe {
+                rd_window_private(
+                    win.pid as i32,
+                    win.id as u32,
+                    win.bounds.x,
+                    win.bounds.y,
+                    win.bounds.w,
+                    win.bounds.h,
+                )
+            }
+        } else {
+            0
+        };
+        // Nothing of the window is read or captured unless the check passed.
+        if let Err(refused) = admit_window(verdict) {
             self.release_capture();
-            bail!("Incognito or private window excluded");
+            return Err(refused);
         }
         let mut frame = Frame {
             source: "Accessibility".into(),
@@ -1157,5 +1170,18 @@ impl DesktopDriver for Native {
                 error
             }
         })
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_refused_window_says_whether_it_is_private_or_unchecked() {
+        assert!(admit_window(0).is_ok());
+        assert_eq!(
+            admit_window(1).unwrap_err().to_string(),
+            "Incognito or private window excluded"
+        );
+        assert_eq!(admit_window(2).unwrap_err().to_string(), UNCHECKED_WINDOW);
     }
 }

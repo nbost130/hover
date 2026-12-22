@@ -554,20 +554,23 @@ static const CFAbsoluteTime privateCheckSeconds = 2.0;
 // Inspect only browser window chrome (never AXWebArea page content) so browsers
 // that omit "Incognito" or "Private" from AXTitle (such as Safari Private
 // Browsing or Chrome on macOS) are caught before any text or pixels are read.
-// An incomplete check cannot authorize reading a page, so it counts as private.
-static bool browserWindowIsPrivate(AXUIElementRef window) {
-    if (!window) return true;
+// An incomplete check cannot authorize reading a page. It is reported apart from
+// a private window, so a caller may look again before giving up.
+typedef enum { RDWindowOrdinary = 0, RDWindowPrivate = 1, RDWindowUnchecked = 2 } RDPrivacy;
+static RDPrivacy windowPrivacy(AXUIElementRef window) {
+    if (!window) return RDWindowUnchecked;
     bool unread = false;
     if (titleMentionsPrivate(validText(checkedAttribute(window, @"AXTitle", &unread))) ||
-        titleMentionsPrivate(validText(checkedAttribute(window, @"AXDescription", &unread))) || unread)
-        return true;
+        titleMentionsPrivate(validText(checkedAttribute(window, @"AXDescription", &unread))))
+        return RDWindowPrivate;
+    if (unread) return RDWindowUnchecked;
     NSMutableArray *queue = [NSMutableArray arrayWithObject:(__bridge id)window];
     CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
     for (NSUInteger i = 0; i < queue.count; i++) {
-        if (CFAbsoluteTimeGetCurrent() - start >= privateCheckSeconds) return true;
+        if (CFAbsoluteTimeGetCurrent() - start >= privateCheckSeconds) return RDWindowUnchecked;
         AXUIElementRef el = (__bridge AXUIElementRef)queue[i];
         NSString *role = validText(checkedAttribute(el, @"AXRole", &unread));
-        if (!role.length) return true;
+        if (!role.length) return RDWindowUnchecked;
         if ([role isEqual:@"AXWebArea"] || [role isEqual:@"AXScrollArea"] ||
             [role isEqual:@"AXMenuBar"] || [role isEqual:@"AXMenu"])
             continue;
@@ -578,20 +581,23 @@ static bool browserWindowIsPrivate(AXUIElementRef window) {
                 chromeLabelIsPrivate(validText(checkedAttribute(el, @"AXDescription", &unread))) ||
                 chromeLabelIsPrivate(validText(checkedAttribute(el, @"AXHelp", &unread))) ||
                 chromeLabelIsPrivate(validText(checkedAttribute(el, @"AXValue", &unread))))
-                return true;
+                return RDWindowPrivate;
         }
         id children = checkedAttribute(el, @"AXChildren", &unread);
-        if (unread) return true;
+        if (unread) return RDWindowUnchecked;
         // A window with nothing in it has no tree to check yet.
-        if (!i && (![children isKindOfClass:NSArray.class] || ![children count])) return true;
+        if (!i && (![children isKindOfClass:NSArray.class] || ![children count])) return RDWindowUnchecked;
         if ([children isKindOfClass:NSArray.class]) {
             for (id child in (NSArray *)children) {
-                if (queue.count >= privateCheckNodes) return true;
+                if (queue.count >= privateCheckNodes) return RDWindowUnchecked;
                 [queue addObject:child];
             }
         }
     }
-    return false;
+    return RDWindowOrdinary;
+}
+static bool browserWindowIsPrivate(AXUIElementRef window) {
+    return windowPrivacy(window) != RDWindowOrdinary;
 }
 char *rd_launch_info(uint32_t expectedBrowser) {
     @autoreleasepool {
@@ -1235,22 +1241,25 @@ static id windowForID(AXUIElementRef app, uint32_t wid, CGRect bounds) {
 }
 // The Rust caller has already identified a browser. A window that cannot be
 // found must not be replaced with another window of the same process.
-bool rd_window_private(int pid, uint32_t wid, double x, double y, double w, double h) {
+// Returns an RDPrivacy value.
+int rd_window_private(int pid, uint32_t wid, double x, double y, double w, double h) {
     @autoreleasepool {
-        if (!atomic_load(&incognitoShieldOn)) return false;
-        if (!AXIsProcessTrusted() || pid <= 0) return true;
+        if (!atomic_load(&incognitoShieldOn)) return RDWindowOrdinary;
+        if (!AXIsProcessTrusted() || pid <= 0) return RDWindowUnchecked;
         AXUIElementRef app = AXUIElementCreateApplication(pid);
         // A browser that misses this is refused, so allow it some time.
         AXUIElementSetMessagingTimeout(app, 0.25);
         NSArray *windows = windowsForID(app, wid, CGRectMake(x, y, w, h));
         // Which of several twins gets captured is unknown, so each must pass.
-        bool blocked = !windows.count;
+        // A private one settles the answer. An unfinished one does not.
+        RDPrivacy found = windows.count ? RDWindowOrdinary : RDWindowUnchecked;
         for (id window in windows) {
-            if (blocked) break;
-            blocked = browserWindowIsPrivate((__bridge AXUIElementRef)window);
+            RDPrivacy one = windowPrivacy((__bridge AXUIElementRef)window);
+            if (one != RDWindowOrdinary) found = one;
+            if (one == RDWindowPrivate) break;
         }
         CFRelease(app);
-        return blocked;
+        return found;
     }
 }
 char *rd_ax(int pid, uint32_t wid, double x, double y, double w, double h, const char *expectedPost) {

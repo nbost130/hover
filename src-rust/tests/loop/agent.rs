@@ -61,6 +61,8 @@ struct Device {
     screen_text: Option<&'static str>,
     /// Text that is drawn in the window but not listed.
     drawn_text: Option<&'static str>,
+    /// Reads whose private check does not finish, as in a browser still opening.
+    unchecked_reads: AtomicUsize,
     /// Reads that fail after a launch because the new window is still moving.
     unsettled_reads: AtomicUsize,
 }
@@ -118,6 +120,13 @@ impl DesktopDriver for Device {
     }
     fn observe(&self, pixels: bool) -> Result<Frame> {
         let read = self.observations.fetch_add(1, SeqCst) + 1;
+        if self
+            .unchecked_reads
+            .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            anyhow::bail!(reflexdesk::guard::UNCHECKED_WINDOW);
+        }
         if !self.destinations.lock().unwrap().is_empty()
             && self
                 .unsettled_reads
@@ -3158,5 +3167,33 @@ async fn a_window_still_opening_is_read_again_but_never_forever() {
         assert_eq!(result.is_ok(), finishes, "{result:?}");
         assert_eq!(lab.launches(), 1);
         assert_eq!(lab.clicks(), usize::from(finishes));
+    }
+}
+
+#[tokio::test]
+async fn an_unfinished_private_check_is_retried_and_never_read_around() {
+    for (failures, passes) in [(2, true), (usize::MAX, false)] {
+        let lab = Scenario::new(
+            Device {
+                unchecked_reads: AtomicUsize::new(failures),
+                ..Default::default()
+            },
+            vec![click("Refresh Metrics"), done()],
+            screen(),
+        );
+        lab.rt.select_mode(Mode::Yolo, false).unwrap();
+        let result = lab.run(GOAL).await;
+        if passes {
+            assert_eq!(result.unwrap()["verified"], true);
+            assert_eq!(lab.clicks(), 1);
+        } else {
+            // YOLO skips a private window and carries on. This ends the task.
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                reflexdesk::guard::UNCHECKED_WINDOW
+            );
+            assert_eq!(lab.clicks(), 0);
+            assert!(lab.screens().is_empty());
+        }
     }
 }
