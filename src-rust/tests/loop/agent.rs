@@ -3208,3 +3208,49 @@ async fn a_planned_action_approved_before_a_pause_is_not_planned_twice() {
     assert_eq!(lab.clicks(), 1);
     assert_eq!(lab.screens().len(), 2);
 }
+
+#[tokio::test]
+async fn typing_with_submit_covers_the_enter_the_request_names() {
+    let lab = yolo(
+        Device {
+            chat: Some(true),
+            ..Default::default()
+        },
+        vec![reply(true), done()],
+    );
+    let v = lab
+        .run("Please type Friday at noon works and press Enter")
+        .await
+        .unwrap();
+    assert_eq!((lab.clicks(), &v["verified"]), (1, &Value::Bool(true)));
+    assert_eq!(lab.screens().len(), 2);
+}
+
+#[tokio::test]
+async fn an_app_already_in_front_needs_only_the_click() {
+    let lab = Scenario::steps(
+        TestWindow::default(),
+        vec![click("Refresh Metrics"), done(), done()],
+    );
+    // Not a bare app name, so the window in front is read before planning.
+    let v = lab
+        .run("Open the Notes window and click Refresh Metrics")
+        .await
+        .unwrap();
+    assert_eq!((lab.clicks(), &v["verified"]), (1, &Value::Bool(true)));
+    assert_eq!((lab.launches(), lab.screens().len()), (0, 2));
+}
+
+#[tokio::test]
+async fn a_short_count_nudges_once_and_never_fails_a_task_that_sent_input() {
+    let lab = Scenario::steps(
+        TestWindow::default(),
+        vec![click("Refresh Metrics"), done(), done()],
+    );
+    let v = lab
+        .run("Please click Refresh Metrics and click Apply changes")
+        .await
+        .unwrap();
+    assert_eq!((lab.clicks(), &v["verified"]), (1, &Value::Bool(false)));
+    assert_eq!(lab.screens().len(), 3);
+}

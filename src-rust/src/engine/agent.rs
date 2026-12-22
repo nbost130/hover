@@ -88,12 +88,33 @@ fn has_followup(goal: &str) -> bool {
 // A planner cannot claim a whole sequence finished after just opening
 // an app. Count explicit input verbs, without treating a requested summary
 // or a single "open the browser and search" as another physical action.
-fn required_actions(goal: &str) -> usize {
+fn required_actions(goal: &str, submissions: usize) -> usize {
     static INPUT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"(?i)(?:^|\bthen\s+|\band\s+|;\s*)(?:(?:please|also)\s+)?(?:double[ -]click|click|tap|type|paste|press|drag|scroll)\s+").unwrap()
     });
     let clean = navigation::without_prefix(goal);
-    let n = INPUT.find_iter(&clean).count();
+    let mut n = 0;
+    let mut typed = false;
+    let mut remaining = submissions;
+    for verb in INPUT.find_iter(&clean) {
+        let action = verb.as_str().trim_end().to_ascii_lowercase();
+        let key = clean[verb.end()..]
+            .split(|c: char| !c.is_alphabetic())
+            .next()
+            .unwrap_or("");
+        // A submitted Type already presses Enter. Count that explicit pair
+        // once without changing the physical gesture index or step limit.
+        if remaining > 0
+            && typed
+            && action.ends_with("press")
+            && (key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return"))
+        {
+            remaining -= 1;
+        } else {
+            n += 1;
+        }
+        typed = action.ends_with("type") || action.ends_with("paste");
+    }
     (n + usize::from(wants_navigation(&clean))).max(1)
 }
 fn wants_navigation(goal: &str) -> bool {
@@ -259,6 +280,7 @@ pub(super) struct Progress {
     looked_up: Option<(u32, u64)>,
     last_verified: bool,
     count: usize,
+    submissions: usize,
 }
 /// One input that went out, kept so it is not sent a second time by mistake.
 struct Sent {
@@ -397,6 +419,7 @@ impl Run<'_> {
             looked_up: None,
             last_verified: false,
             count: 0,
+            submissions: 0,
         });
         let mut history = start.history;
         // Every input sent, the screen it was sent to, and whether it worked.
@@ -414,6 +437,7 @@ impl Run<'_> {
         let mut expected = start.expected;
         let mut waits = 0;
         let mut count = start.count;
+        let mut submissions = start.submissions;
         let mut last_verified = start.last_verified;
         let mut moved = 0;
         // A window where something was sent and the result is still unknown.
@@ -476,6 +500,7 @@ impl Run<'_> {
                         looked_up,
                         last_verified,
                         count,
+                        submissions,
                     });
                 }
                 return Ok(json!({
@@ -842,7 +867,11 @@ impl Run<'_> {
                             json!({"answer":format!("I took no action. {reply}"),"steps":0,"verified":false}),
                         );
                     }
-                    if count < required_actions(goal)
+                    // An app already in front needs no launch, so that step
+                    // is not missing.
+                    let in_front = usize::from(launches.is_empty() && wants_navigation(goal));
+                    let missing = count + in_front < required_actions(goal, submissions);
+                    if missing
                         && turn < TURNS
                         && !history.last().is_some_and(|s| s.starts_with("Incomplete:"))
                     {
@@ -852,9 +881,11 @@ impl Run<'_> {
                         }
                         continue;
                     }
-                    ensure!(count >= required_actions(goal),
+                    // The count is a guess from the wording. After one nudge
+                    // it must not fail a task that has sent input.
+                    ensure!(!missing || !actions.is_empty(),
                         "The execution model stopped before completing all requested steps. Check the current window.");
-                    if !last_verified || unresolved.is_some() {
+                    if missing || !last_verified || unresolved.is_some() {
                         self.log(
                             "unverified",
                             "Result unconfirmed",
@@ -944,7 +975,8 @@ impl Run<'_> {
                         return Ok(receipt.value);
                     }
                     let Some(pid) = receipt.pid else {
-                        if has_followup(goal) || !navigation_first || required_actions(goal) > 1 {
+                        if has_followup(goal) || !navigation_first || required_actions(goal, 0) > 1
+                        {
                             self.log(
                                 "unverified",
                                 "Task unfinished",
@@ -1271,6 +1303,9 @@ impl Run<'_> {
                 .verify_agent_action(c, &mut f, &action, &pick, commits)
                 .await?;
             last_verified = verified_change;
+            if matches!(action.gesture, Gesture::Type { submit: true, .. }) {
+                submissions += 1;
+            }
             // An explicit single click needs no generated closing turn once
             // the normal verification loop has seen the control change.
             if fresh
@@ -1280,7 +1315,7 @@ impl Run<'_> {
                 && !commits
                 && matches!(action.gesture, Gesture::Click)
                 && !has_followup(goal)
-                && required_actions(goal) == 1
+                && required_actions(goal, submissions) == 1
                 && (after_frame.window.pid, after_frame.window.id) == here
             {
                 let answer =
@@ -1886,6 +1921,19 @@ mod tests {
         assert!(super::literal_target(goal, 0, &frame).is_none());
         frame.targets = vec![button("Delete")];
         assert!(super::literal_target("Tap the Delete button", 0, &frame).is_none());
+    }
+    #[test]
+    fn a_submitted_type_covers_one_requested_enter_only() {
+        use super::required_actions;
+        let goal = "Type hello and press Enter";
+        assert_eq!(required_actions(goal, 0), 2);
+        assert_eq!(required_actions(goal, 1), 1);
+        assert_eq!(
+            required_actions("Type hello and press Enter then press Enter", 1),
+            2
+        );
+        assert_eq!(required_actions("Type hello and press Tab", 1), 2);
+        assert_eq!(required_actions("Click Next then press Enter", 1), 2);
     }
     #[test]
     fn typed_text_becomes_one_line_so_it_cannot_send_early() {
