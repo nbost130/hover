@@ -2509,6 +2509,11 @@ impl Runtime {
                 self.event("voice_asset", event);
             }
         }
+        // The activity log also shows voice runs, which keep no trace of their own.
+        for line in providers::credits::fallbacks(&record) {
+            // Never fail a finished action over a log line.
+            let _ = job.log("route", line, "", None, None, None);
+        }
         if let Err(e) = &output {
             // Voice turns have no saved conversation trace. Preserve only the
             // selector's classified failure, never its request or response.

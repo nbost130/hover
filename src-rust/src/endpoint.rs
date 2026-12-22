@@ -6,6 +6,10 @@ use reqwest::{Client, RequestBuilder};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::LazyLock, time::Duration};
 
+/// Output caps sent with each request. The credit ledger prices them.
+pub(crate) const RESPONSES_MAX_OUTPUT: i64 = 2400;
+pub(crate) const MESSAGES_MAX_OUTPUT: i64 = 2000;
+
 static LOOPBACK: LazyLock<Client> = LazyLock::new(|| {
     Client::builder()
         .no_proxy()
@@ -302,7 +306,7 @@ impl<'a> Target<'a> {
                 if let Some(jpeg) = image {
                     content.push(json!({"type":"input_image","image_url":uri(jpeg)}))
                 }
-                let mut body = json!({"model":model,"input":[{"role":"user","content":content}],"store":false,"max_output_tokens":2400});
+                let mut body = json!({"model":model,"input":[{"role":"user","content":content}],"store":false,"max_output_tokens":RESPONSES_MAX_OUTPUT});
                 if json_mode {
                     body["text"] = json!({"format":{"type":"json_object"}})
                 }
@@ -315,7 +319,7 @@ impl<'a> Target<'a> {
                 }
                 (
                     "messages",
-                    json!({"model":model,"max_tokens":2000,"messages":[{"role":"user","content":parts}]}),
+                    json!({"model":model,"max_tokens":MESSAGES_MAX_OUTPUT,"messages":[{"role":"user","content":parts}]}),
                 )
             }
             Protocol::Ollama => {

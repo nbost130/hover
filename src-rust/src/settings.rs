@@ -26,6 +26,15 @@ pub fn http() -> Client {
         .build()
         .expect("HTTP client")
 }
+/// A request the provider cannot have billed: it was never delivered, or it
+/// was refused before a model ran. Anything less certain is a plain error.
+#[derive(Debug)]
+pub(crate) struct Unbilled(pub(crate) String);
+impl std::fmt::Display for Unbilled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 pub async fn request(req: RequestBuilder, provider: &str) -> Result<Value> {
     const LIMIT: usize = 32 * 1024 * 1024;
     let mut response = req
@@ -33,14 +42,19 @@ pub async fn request(req: RequestBuilder, provider: &str) -> Result<Value> {
         .send()
         .await
         .map_err(|e| {
-            anyhow!(
+            let message = format!(
                 "{provider} {}",
                 if e.is_timeout() {
                     "timed out"
                 } else {
                     "could not connect"
                 }
-            )
+            );
+            if e.is_connect() {
+                anyhow::Error::msg(Unbilled(message))
+            } else {
+                anyhow!(message)
+            }
         })?;
     let status = response.status();
     if !status.is_success() {
@@ -54,7 +68,11 @@ pub async fn request(req: RequestBuilder, provider: &str) -> Result<Value> {
             409 => "Check the published version",
             _ => "Request failed",
         };
-        bail!("{provider} returned {status}. {why}")
+        let message = format!("{provider} returned {status}. {why}");
+        if matches!(status.as_u16(), 400..=404 | 413 | 422 | 429) {
+            return Err(anyhow::Error::msg(Unbilled(message)));
+        }
+        bail!(message)
     }
     let gzipped = response
         .headers()

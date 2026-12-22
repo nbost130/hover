@@ -472,10 +472,7 @@ pub async fn generate(
                 crate::trace::record("provider", route.label(), 0., 0, 0., "");
                 return finish_generation(k, &route.prefs(), started, Ok(answer));
             }
-            Err(_) => crate::trace::fallback(
-                route.label(),
-                "API unavailable or credit limit reached, using subscription",
-            ),
+            Err(e) => route.passed_over(&e),
         }
     }
     let output = executor_reply(http, k, p, &text, image, structured).await;
