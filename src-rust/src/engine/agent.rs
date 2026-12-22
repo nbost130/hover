@@ -1486,14 +1486,19 @@ impl Run<'_> {
         Ok(())
     }
     /// Ask before one step, whatever the approval setting is.
-    async fn ask_app(&mut self, window: &WindowInfo) -> Result<()> {
+    pub(super) async fn ask_app(&mut self, window: &WindowInfo) -> Result<()> {
         let app = self.engine.secrets().redactor.display(&window.app);
         let label = format!("Carry on in {}?", short(&app, 40));
-        let reason = "This is a different app from the one this task started in. Nothing in it has been shown to a model yet.";
+        let voice_session = self.spoken_session();
+        let reason = if voice_session.is_some() {
+            "A different app. Nothing in it has been shown to a model yet. Say “Hover approve” or “Hover cancel”."
+        } else {
+            "This is a different app from the one this task started in. Nothing in it has been shown to a model yet."
+        };
         self.log("review", &label, reason, None, None, Some(window.bounds))?;
         self.ready().await?;
         let waiting = Instant::now();
-        self.review(Review {
+        let card = Review {
             nonce: Uuid::new_v4().to_string(),
             req_id: self.id.clone(),
             label,
@@ -1503,8 +1508,8 @@ impl Run<'_> {
             probability: 0.,
             rect: window.bounds,
             expires: review_expiry(),
-        })
-        .await?;
+        };
+        self.review_inner(card, voice_session).await?;
         if let Some(t) = self.tick.as_mut() {
             *t += waiting.elapsed()
         }

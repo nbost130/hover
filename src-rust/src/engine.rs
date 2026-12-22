@@ -1619,7 +1619,8 @@ impl Runtime {
             && item.created.elapsed().as_secs() < REVIEW_TTL)
             .then(|| item.card.nonce.clone())
     }
-    // Local confirmation window or a local microphone answer to a reading card.
+    // Local confirmation window, or a local microphone answer to a card about
+    // reading a window or an app.
     pub fn respond(&self, nonce: &str, allow: bool) -> Result<()> {
         let mut pending = self.pending.lock().unwrap();
         let item = pending.as_ref().context("No pending action")?;
@@ -3027,11 +3028,7 @@ impl Run<'_> {
         let label = format!("Keep reading {}?", short(&app, 40));
         self.ready().await?;
         let waiting = Instant::now();
-        let voice_session = self
-            .chat
-            .filter(|_| self.origin == Origin::Voice)
-            .and_then(|c| c.lock().unwrap().gemini_session.clone())
-            .filter(|_| crate::voice::approval::available());
+        let voice_session = self.spoken_session();
         let reason = if voice_session.is_some() {
             "Check the text. Say “Hover approve” or “Hover cancel”.".to_owned()
         } else {
@@ -3061,6 +3058,14 @@ impl Run<'_> {
             let _ = tokio::task::spawn_blocking(move || dev.focus(&window)).await;
         }
         Ok(())
+    }
+    /// The voice call whose user may answer a card about reading out loud. A
+    /// card for one action is answered on screen only.
+    fn spoken_session(&self) -> Option<String> {
+        self.chat
+            .filter(|_| self.origin == Origin::Voice)
+            .and_then(|c| c.lock().unwrap().gemini_session.clone())
+            .filter(|_| crate::voice::approval::available())
     }
     fn check_drive_mode(&self) -> Result<()> {
         ensure!(
@@ -4245,6 +4250,40 @@ mod asset_tests {
             &mut bare,
             &mut page("", "Preapproved by the billing team")
         ));
+    }
+    #[tokio::test]
+    async fn the_app_card_can_be_answered_by_voice() {
+        let temp = tempfile::tempdir().unwrap();
+        let rt = Runtime::new(
+            temp.path().into(),
+            Arc::new(platform::Native),
+            Keys::default(),
+            Prefs::default(),
+            Arc::new(Network),
+            Arc::new(|_, _| {}),
+        )
+        .unwrap();
+        let chat = Mutex::new(Chat {
+            gemini_session: Some("call".into()),
+            ..Default::default()
+        });
+        let mut run = rt.reader(Some(&chat)).unwrap();
+        let window = WindowInfo {
+            app: "Mail".into(),
+            ..Default::default()
+        };
+        // Without a local speech model no card can be spoken to.
+        let spoken = crate::voice::approval::available();
+        let (result, ()) = tokio::join!(run.ask_app(&window), async {
+            tokio::task::yield_now().await;
+            let card = rt.card().unwrap();
+            assert_eq!(card.label, "Carry on in Mail?");
+            assert_eq!(card.reason.contains("Hover approve"), spoken);
+            assert_eq!(rt.voice_review("call").is_some(), spoken);
+            assert_eq!(rt.voice_review("other"), None);
+            rt.respond(&card.nonce, true).unwrap();
+        });
+        result.unwrap();
     }
     #[tokio::test]
     async fn voice_answers_target_only_the_current_reading_card() {
