@@ -2021,7 +2021,7 @@ bool rd_focus(int pid, unsigned int wid) {
 }
 static bool systemPlane(NSDictionary *info, CGPoint point) {
     int layer = [info[(id)kCGWindowLayer] intValue];
-    if (layer != 21 && layer != 24)
+    if (layer != 20 && layer != 21 && layer != 23 && layer != 24)
         return false;
     CGDirectDisplayID display = 0;
     uint32_t count = 0;
@@ -2086,6 +2086,10 @@ static bool pointReaches(int pid, unsigned int window, CGPoint point) {
         dispatch_sync(dispatch_get_main_queue(), check);
     return exact && NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid;
 }
+static bool floatingPanelNeedsProof(int layer, pid_t owner, pid_t target) {
+    return layer == NSFloatingWindowLevel && owner > 0 && owner != getpid() && owner != target;
+}
+
 int rd_hit(int pid, unsigned int wid, double x, double y) {
     @autoreleasepool {
         if (!atomic_load(&listening))
@@ -2100,14 +2104,16 @@ int rd_hit(int pid, unsigned int wid, double x, double y) {
             if ([d[(id)kCGWindowNumber] unsignedIntValue] == wid &&
                 [d[(id)kCGWindowOwnerPID] intValue] == pid)
                 return verifyPoint && !pointReaches(pid, wid, p) ? 5 : 0;
-            // A window above the status layer may be a click-through overlay, such
-            // as a screen recorder's capture frame. Do not refuse on its layer
-            // alone: keep going and let the exact hit test below decide whether
-            // the point really reaches the target. An opaque window still fails
-            // that test. Hover's own windows are handled by the caller.
+            // A window above the status layer, or another app's floating panel,
+            // may be a click-through overlay, such as a screen recorder's capture
+            // frame. Do not refuse on its layer alone: keep going and let the
+            // exact hit test below decide whether the point really reaches the
+            // target. A window that takes the click still fails that test. Hover's
+            // own windows are handled by the caller.
+            int layer = [d[(id)kCGWindowLayer] intValue];
+            pid_t owner = [d[(id)kCGWindowOwnerPID] intValue];
             if (systemCursor(d) || systemPlane(d, p) ||
-                ([d[(id)kCGWindowLayer] intValue] >= 25 &&
-                 [d[(id)kCGWindowOwnerPID] intValue] != getpid())) {
+                (owner != getpid() && layer >= 25) || floatingPanelNeedsProof(layer, owner, pid)) {
                 verifyPoint = true;
                 continue;
             }

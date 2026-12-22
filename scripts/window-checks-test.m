@@ -13,6 +13,10 @@ static NSDictionary *fixtureApp;
 static NSArray *screen;
 static id written;
 
+static pid_t frontPID = 1234, elementPID = 1234;
+static NSInteger topNumber = 50;
+static NSString *ownerBundle = @"com.google.Chrome", *ownerPath = @"/Applications/Google Chrome.app";
+
 // NSNull stands for a read that timed out.
 static AXError fixtureAttribute(AXUIElementRef el, CFStringRef key, CFTypeRef *value) {
     id result = ((__bridge NSDictionary *)el)[(__bridge NSString *)key];
@@ -30,6 +34,26 @@ static AXError fixtureSet(AXUIElementRef el, CFStringRef key, CFTypeRef value) {
     written = (__bridge id)el;
     return kAXErrorSuccess;
 }
+static AXError fixtureElementAt(AXUIElementRef system, float x, float y, AXUIElementRef *element) {
+    (void)system; (void)x; (void)y;
+    *element = (AXUIElementRef)CFBridgingRetain(@{});
+    return kAXErrorSuccess;
+}
+static AXError fixtureElementPID(AXUIElementRef el, pid_t *pid) {
+    (void)el;
+    *pid = elementPID;
+    return kAXErrorSuccess;
+}
+static CGError fixtureDisplays(CGPoint point, uint32_t max, CGDirectDisplayID *displays, uint32_t *count) {
+    (void)point; (void)max;
+    displays[0] = 1;
+    *count = 1;
+    return kCGErrorSuccess;
+}
+#define AXUIElementCopyElementAtPosition fixtureElementAt
+#define AXUIElementGetPid fixtureElementPID
+#define CGGetDisplaysWithPoint fixtureDisplays
+#define CGDisplayBounds(screen) ((void)(screen), CGRectMake(0, 0, 1920, 1080))
 #define AXUIElementCopyAttributeValue fixtureAttribute
 #define AXUIElementSetAttributeValue fixtureSet
 #define AXUIElementCreateApplication(pid) ((AXUIElementRef)CFBridgingRetain(fixtureApp))
@@ -42,15 +66,28 @@ static AXError fixtureSet(AXUIElementRef el, CFStringRef key, CFTypeRef value) {
 @interface FixtureRunning : NSObject
 @end
 @implementation FixtureRunning
-- (NSString *)bundleIdentifier { return @"com.google.Chrome"; }
-- (NSURL *)bundleURL { return [NSURL fileURLWithPath:@"/Applications/Google Chrome.app"]; }
+- (NSString *)bundleIdentifier { return ownerBundle; }
+- (NSURL *)bundleURL { return [NSURL fileURLWithPath:ownerPath]; }
+- (pid_t)processIdentifier { return frontPID; }
 @end
 static id fixtureRunning(id self, SEL sel, pid_t pid) {
     (void)self; (void)sel; (void)pid;
     return [FixtureRunning new];
 }
 
+static id fixtureFront(id self, SEL sel) {
+    (void)self; (void)sel;
+    return [FixtureRunning new];
+}
+static NSInteger fixtureNumberAt(id self, SEL sel, NSPoint point, NSInteger below) {
+    (void)self; (void)sel; (void)point; (void)below;
+    return topNumber;
+}
+
 static const CGRect place = {{50, 100}, {800, 600}};
+
+// The window list's own rectangle format.
+static id bounds(CGRect r) { return CFBridgingRelease(CGRectCreateDictionaryRepresentation(r)); }
 
 static NSDictionary *button(void) { return @{@"AXRole": @"AXButton"}; }
 static NSMutableArray *buttons(NSUInteger count) {
@@ -127,7 +164,7 @@ static void checkAskedWindow(void) {
 static void checkWindowAction(void) {
     NSDictionary *focused = ordinary(1), *asked = ordinary(2);
     use(focused, @[focused, asked]);
-    screen = @[@{(id)kCGWindowNumber: @2, (id)kCGWindowOwnerPID: @1234, (id)kCGWindowBounds: box(place)}];
+    screen = @[@{(id)kCGWindowNumber: @2, (id)kCGWindowOwnerPID: @1234, (id)kCGWindowBounds: bounds(place)}];
     written = nil;
     CHECK(rd_window_action(1234, 2, 5, 0));
     CHECK(written == asked);
@@ -136,15 +173,86 @@ static void checkWindowAction(void) {
     CHECK(!written);
 }
 
+static NSDictionary *layered(unsigned wid, pid_t owner, int layer, CGRect at) {
+    return @{(id)kCGWindowNumber: @(wid), (id)kCGWindowOwnerPID: @(owner), (id)kCGWindowLayer: @(layer),
+             (id)kCGWindowAlpha: @1, (id)kCGWindowBounds: bounds(at)};
+}
+// The target is window 50 of process 1234, under one other window.
+static int hitUnder(pid_t owner, int layer, CGRect at) {
+    screen = @[layered(60, owner, layer, at), layered(50, 1234, 0, place)];
+    return rd_hit(1234, 50, 400, 300);
+}
+
+static void checkCoveredClicks(void) {
+    CGRect display = CGRectMake(0, 0, 1920, 1080), panel = CGRectMake(300, 200, 300, 200);
+    atomic_store(&listening, true);
+    CHECK(hitUnder(777, NSNormalWindowLevel, panel) == 5);
+
+    // A floating panel of another app: click-through passes, one that takes clicks blocks.
+    CHECK(hitUnder(777, NSFloatingWindowLevel, panel) == 0);
+    topNumber = 60;
+    CHECK(hitUnder(777, NSFloatingWindowLevel, panel) == 5);
+    topNumber = 50;
+    elementPID = 777;
+    CHECK(hitUnder(777, NSFloatingWindowLevel, panel) == 5);
+    elementPID = 1234;
+    CHECK(hitUnder(1234, NSFloatingWindowLevel, panel) == 4);
+
+    struct { int layer; NSString *bundle, *path; } planes[] = {
+        {20, @"com.apple.dock", @"/System/Library/CoreServices/Dock.app"},
+        {23, @"com.apple.notificationcenterui", @"/System/Library/CoreServices/NotificationCenter.app"},
+    };
+    for (size_t i = 0; i < sizeof(planes) / sizeof(*planes); i++) {
+        ownerBundle = planes[i].bundle;
+        ownerPath = planes[i].path;
+        CHECK(hitUnder(777, planes[i].layer, display) == 0);
+        topNumber = 60;
+        CHECK(hitUnder(777, planes[i].layer, display) == 5);
+        topNumber = 50;
+        // Only the whole-display surface of the system's own copy qualifies.
+        CHECK(hitUnder(777, planes[i].layer, CGRectInset(display, 1, 0)) == 5);
+        ownerPath = @"/tmp/Copy.app";
+        CHECK(hitUnder(777, planes[i].layer, display) == 5);
+    }
+    ownerBundle = @"com.google.Chrome";
+    ownerPath = @"/Applications/Google Chrome.app";
+}
+
+static void checkSystemPlanes(void) {
+    CGRect display = CGRectMake(0, 0, 3840, 1080);
+    NSString *dock = @"com.apple.dock", *path = @"/System/Library/CoreServices/Dock.app";
+    CHECK(requiresSystemHitTest(20, display, display, dock, path));
+    CHECK(!requiresSystemHitTest(20, CGRectInset(display, 1, 0), display, dock, path));
+    CHECK(!requiresSystemHitTest(20, display, display, dock, @"/tmp/Dock.app"));
+    CHECK(!requiresSystemHitTest(20, display, display, @"other", path));
+    CHECK(!requiresSystemHitTest(21, display, display, dock, path));
+    CHECK(!requiresSystemHitTest(20, CGRectZero, CGRectZero, dock, path));
+    NSString *nc = @"com.apple.notificationcenterui";
+    NSString *ncPath = @"/System/Library/CoreServices/NotificationCenter.app";
+    CHECK(requiresSystemHitTest(21, display, display, nc, ncPath));
+    CHECK(requiresSystemHitTest(23, display, display, nc, ncPath));
+    CHECK(!requiresSystemHitTest(23, CGRectInset(display, 1, 0), display, nc, ncPath));
+    CHECK(!requiresSystemHitTest(23, display, display, nc, @"/tmp/NotificationCenter.app"));
+    CHECK(!requiresSystemHitTest(23, display, display, @"other", ncPath));
+    CHECK(!requiresSystemHitTest(22, display, display, nc, ncPath));
+}
+
 int main(void) {
     @autoreleasepool {
         alarm(30);
         Method running = class_getClassMethod(NSRunningApplication.class,
                                               @selector(runningApplicationWithProcessIdentifier:));
         method_setImplementation(running, (IMP)fixtureRunning);
+        method_setImplementation(class_getInstanceMethod(NSWorkspace.class, @selector(frontmostApplication)),
+                                 (IMP)fixtureFront);
+        method_setImplementation(class_getClassMethod(NSWindow.class,
+                                     @selector(windowNumberAtPoint:belowWindowWithWindowNumber:)),
+                                 (IMP)fixtureNumberAt);
         checkPrivateWalk();
         checkAskedWindow();
         checkWindowAction();
+        checkSystemPlanes();
+        checkCoveredClicks();
         if (failures) {
             fprintf(stderr, "%d window checks failed.\n", failures);
             return 1;
