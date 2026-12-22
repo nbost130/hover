@@ -101,6 +101,8 @@ struct Tree {
     values: Vec<String>,
     targets: Vec<Target>,
     spans: Vec<Span>,
+    #[serde(default)]
+    states: Vec<Span>,
     secure: bool,
     changed: bool,
     partial: bool,
@@ -260,6 +262,7 @@ impl Native {
         frame.x_page = ax.x_page;
         frame.targets = ax.targets;
         frame.spans = ax.spans;
+        frame.unlisted_states = ax.states;
         frame.field_values = ax.values;
         if private_frame(&frame) {
             self.release_capture();
@@ -299,6 +302,7 @@ impl Native {
                 frame.x_page = retry.x_page;
                 frame.targets = retry.targets;
                 frame.spans = retry.spans;
+                frame.unlisted_states = retry.states;
                 frame.field_values = retry.values;
                 incomplete = retry.partial || retry.changed;
             }
@@ -810,6 +814,7 @@ impl DesktopDriver for Native {
             document: ax.document,
             x_page: ax.x_page,
             spans: ax.spans,
+            unlisted_states: ax.states,
             targets: ax.targets,
             source: "Accessibility".into(),
             ..Default::default()

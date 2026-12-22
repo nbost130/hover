@@ -1240,7 +1240,7 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
         });
         CGRect cullBounds = CGRectInset(bounds, -40, -40);
         NSMutableArray *stack = [NSMutableArray arrayWithObject:win], *targets = [NSMutableArray new],
-                       *spans = [NSMutableArray new];
+                       *spans = [NSMutableArray new], *states = [NSMutableArray new];
         NSMutableArray *values = [NSMutableArray new];
         NSDictionary *document = nil;
         NSString *xURL = @"";
@@ -1334,9 +1334,10 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                 } else if (![valText isEqual:label])
                     state = valText;
             }
-            if ([controls containsObject:role] && visible &&
-                !([v[7] isKindOfClass:NSNumber.class] && ![v[7] boolValue]) && (label.length || editable) &&
-                targets.count < 240) {
+            BOOL offered = [controls containsObject:role] && visible &&
+                           !([v[7] isKindOfClass:NSNumber.class] && ![v[7] boolValue]) &&
+                           (label.length || editable) && targets.count < 240;
+            if (offered) {
                 [targets addObject:@{
                     @"role" : role,
                     @"label" : label.length ? label : @"Text field",
@@ -1346,6 +1347,11 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                 }];
             } else if (label.length && spans.count < 800) {
                 [spans addObject:@{@"text" : label, @"rect" : box(r)}];
+            }
+            // Not offered as a control, so its state would otherwise never be scanned.
+            if (!offered && state.length && states.count < 800) {
+                NSString *text = label.length ? [NSString stringWithFormat:@"%@ %@", label, state] : state;
+                [states addObject:@{@"text" : text, @"rect" : box(r)}];
             }
             if ([v[8] isKindOfClass:NSArray.class] && ![skipChildren containsObject:role]) {
                 BOOL offscreenLeafGroup = !xURL.length && r.size.width > 0 && r.size.height > 0 &&
@@ -1367,10 +1373,11 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             @"x_page":@{@"url":xURL,@"links":links,@"text":pageText,@"draft":@(draft),
                         @"post_engagement":postEngagement},
             @"spans" : spans,
+            @"states" : states,
             @"values" : values,
             @"secure" : @(secure),
             @"changed" : @(changed),
-            @"partial" : (stack.count || targets.count >= 240 || spans.count >= 800) ? @YES : @NO
+            @"partial" : (stack.count || targets.count >= 240 || spans.count >= 800 || states.count >= 800) ? @YES : @NO
         });
     }
 }

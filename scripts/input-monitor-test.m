@@ -32,7 +32,33 @@ static AXError fixtureAttribute(AXUIElementRef el, CFStringRef key, CFTypeRef *v
     *value = CFBridgingRetain(result);
     return kAXErrorSuccess;
 }
+static NSDictionary *fixtureApplication;
+static AXError fixtureAttributes(AXUIElementRef el, CFArrayRef names, AXCopyMultipleAttributeOptions options,
+                                 CFArrayRef *values) {
+    (void)options;
+    NSDictionary *attrs = (__bridge NSDictionary *)el;
+    NSMutableArray *result = [NSMutableArray array];
+    for (NSString *name in (__bridge NSArray *)names) [result addObject:attrs[name] ?: NSNull.null];
+    *values = CFBridgingRetain(result);
+    return kAXErrorSuccess;
+}
+static AXUIElementRef fixtureApp(pid_t pid) {
+    (void)pid;
+    return (AXUIElementRef)CFBridgingRetain(fixtureApplication ?: @{});
+}
+static AXError fixtureTimeout(AXUIElementRef el, float seconds) {
+    (void)el; (void)seconds;
+    return kAXErrorSuccess;
+}
+static AXError fixtureSet(AXUIElementRef el, CFStringRef key, CFTypeRef value) {
+    (void)el; (void)key; (void)value;
+    return kAXErrorSuccess;
+}
 #define AXUIElementCopyAttributeValue fixtureAttribute
+#define AXUIElementCopyMultipleAttributeValues fixtureAttributes
+#define AXUIElementCreateApplication fixtureApp
+#define AXUIElementSetMessagingTimeout fixtureTimeout
+#define AXUIElementSetAttributeValue fixtureSet
 #define AXIsProcessTrusted() accessibilityGranted
 #define CGPreflightListenEventAccess() inputGranted
 #define CGPreflightScreenCaptureAccess() false
@@ -101,10 +127,51 @@ static void checkWindows(void) {
     assert(!standardWindowForBounds(owner, front));
 }
 
+static NSDictionary *element(NSString *role, CGRect r, NSDictionary *more) {
+    NSMutableDictionary *result = [@{
+        @"AXRole": role,
+        @"AXPosition": CFBridgingRelease(AXValueCreate(kAXValueCGPointType, &r.origin)),
+        @"AXSize": CFBridgingRelease(AXValueCreate(kAXValueCGSizeType, &r.size))
+    } mutableCopy];
+    [result addEntriesFromDictionary:more ?: @{}];
+    return result;
+}
+
+// Runs the real tree walk over one window holding `children`.
+static NSDictionary *readTree(NSArray *children) {
+    NSDictionary *window = element(@"AXWindow", CGRectMake(0, 0, 800, 600), @{@"AXChildren": children});
+    fixtureApplication = @{@"AXFocusedWindow": window, @"AXWindows": @[window]};
+    char *raw = rd_ax(getpid() + 3, 0, 0, 800, 600, NULL);
+    assert(raw);
+    NSDictionary *result = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:raw length:strlen(raw)]
+                                                           options:0 error:nil];
+    rd_free(raw);
+    assert(result);
+    return result;
+}
+
+static void checkStates(void) {
+    accessibilityGranted = true;
+    CGRect at = CGRectMake(10, 10, 20, 20);
+    NSMutableArray *children = [NSMutableArray array];
+    for (int i = 0; i < 240; i++)
+        [children addObject:element(@"AXButton", at, @{@"AXTitle": @"Go"})];
+    [children addObject:element(@"AXCheckBox", at, @{@"AXTitle": @"Past the limit", @"AXValue": @1})];
+    [children addObject:element(@"AXCheckBox", at, @{@"AXTitle": @"Disabled", @"AXValue": @0, @"AXEnabled": @NO})];
+    NSDictionary *tree = readTree(children);
+    NSArray *states = [tree[@"states"] valueForKey:@"text"];
+    assert([tree[@"targets"] count] == 240);
+    assert(([states isEqual:@[ @"Past the limit on", @"Disabled off" ]]));
+    // The label stays where it was, so text split across labels still joins.
+    assert(([[tree[@"spans"] valueForKey:@"text"] isEqual:@[ @"Past the limit", @"Disabled" ]]));
+    accessibilityGranted = false;
+}
+
 int main(void) {
     @autoreleasepool {
         checkWindows();
         alarm(8);
+        checkStates();
         pid_t target = getpid() + 1, other = getpid() + 2;
         assert(floatingPanelNeedsProof(NSFloatingWindowLevel, other, target));
         assert(!floatingPanelNeedsProof(NSNormalWindowLevel, other, target));
