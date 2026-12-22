@@ -137,11 +137,19 @@ fn one_line(text: String) -> String {
     if !text.contains(breaks) {
         return text;
     }
-    text.split(breaks)
-        .map(|line| line.trim_matches(' '))
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut lines: Vec<&str> = text.split(breaks).collect();
+    let last = lines.len() - 1;
+    // Spaces at the two outer ends of the text are not beside a break.
+    for (i, line) in lines.iter_mut().enumerate() {
+        if i > 0 {
+            *line = line.trim_start_matches(' ');
+        }
+        if i < last {
+            *line = line.trim_end_matches(' ');
+        }
+    }
+    lines.retain(|line| !line.is_empty());
+    lines.join(" ")
 }
 // A planner cannot claim a whole sequence finished after just opening
 // an app. Count explicit input verbs, without treating a requested summary
@@ -1090,6 +1098,20 @@ mod tests {
         );
         assert_eq!(required_actions("Type hello and press Tab", 1), 2);
         assert_eq!(required_actions("Click Next then press Enter", 1), 2);
+    }
+
+    #[test]
+    fn one_line_trims_only_beside_a_line_break() {
+        for (planned, typed) in [
+            ("  first\nsecond  ", "  first second  "),
+            ("  first  \r\n  second  ", "  first second  "),
+            ("\n  first\n\n \nsecond  \n", "first second"),
+            ("  first\u{2028}", "  first"),
+            ("\u{2029}second  ", "second  "),
+            ("  untouched  ", "  untouched  "),
+        ] {
+            assert_eq!(one_line(planned.into()), typed, "{planned:?}");
+        }
     }
 
     #[test]
