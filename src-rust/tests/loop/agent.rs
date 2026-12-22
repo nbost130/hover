@@ -56,6 +56,9 @@ struct Device {
     pages: bool,
     /// Models two rows, each with its own "Edit" button, that show nothing.
     rows: bool,
+    /// Models the only window closing with the first input, which leaves
+    /// nothing in front to read.
+    closes: bool,
     /// Models the text field losing the focus, before or after some typing.
     interrupted: Mutex<Option<bool>>,
     /// Models the control sliding to a new place from this read onward.
@@ -123,7 +126,14 @@ impl DesktopDriver for Device {
             ..Default::default()
         })
     }
+    fn window_open(&self, _: &WindowInfo) -> Option<bool> {
+        self.closes.then(|| self.window.writes.load(SeqCst) == 0)
+    }
     fn observe(&self, pixels: bool) -> Result<Frame> {
+        ensure!(
+            !self.closes || self.window.writes.load(SeqCst) == 0,
+            "Focus a desktop window first"
+        );
         let read = self.observations.fetch_add(1, SeqCst) + 1;
         if !self.destinations.lock().unwrap().is_empty()
             && self
@@ -2556,12 +2566,10 @@ async fn untrusted_or_protected_views_never_reach_the_planner() {
         },
         vec![click("Refresh Metrics"), done()],
     );
-    assert!(lab
-        .run(GOAL)
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("Protected"));
+    // The click went out, so this is unconfirmed rather than failed.
+    let v = lab.run(GOAL).await.unwrap();
+    assert!(v["answer"].as_str().unwrap().contains("Protected"), "{v}");
+    assert_eq!(v["verified"], false);
     assert_eq!(lab.clicks(), 1);
     assert_eq!(lab.screens(), [true]);
 }
@@ -3270,4 +3278,53 @@ async fn the_same_name_on_another_row_is_another_control() {
     );
     lab.run("Edit both rows in this window").await.unwrap();
     assert_eq!(lab.clicks(), 2);
+}
+
+#[tokio::test]
+async fn closing_the_last_window_is_a_success_not_a_read_error() {
+    let quit = || AgentMove::Hotkey {
+        key: "quit_app".into(),
+        reason: String::new(),
+    };
+    // Waiting for a window that is not coming must not fail the task either.
+    for next in [vec![quit(), done()], vec![quit(), wait(150), done()]] {
+        let lab = yolo(
+            Device {
+                closes: true,
+                ..Default::default()
+            },
+            next,
+        );
+        let v = lab.run("Quit Notes").await.unwrap();
+        assert_eq!((lab.clicks(), &v["verified"]), (1, &json!(true)), "{v}");
+        assert!(!lab.screens().last().unwrap());
+    }
+}
+
+#[tokio::test]
+async fn a_window_that_cannot_be_read_after_an_input_leaves_it_unconfirmed() {
+    let gone = Device {
+        closes: true,
+        ..Default::default()
+    };
+    let protected = Device {
+        window: TestWindow {
+            protected_after: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // A click was not asked to close anything, so this proves nothing.
+    for (device, why) in [
+        (gone, "Focus a desktop window first"),
+        (protected, "Protected window excluded"),
+    ] {
+        let lab = yolo(device, vec![click("Refresh Metrics")]);
+        let v = lab.run(GOAL).await.unwrap();
+        assert_eq!((lab.clicks(), &v["verified"]), (1, &json!(false)), "{v}");
+        let answer = v["answer"].as_str().unwrap();
+        assert!(answer.contains(why), "{answer}");
+        // The planner is not asked about a window it may not see.
+        assert_eq!(lab.screens(), [true]);
+    }
 }
