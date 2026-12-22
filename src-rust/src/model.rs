@@ -77,6 +77,9 @@ pub struct Target {
     pub protected: bool,
 }
 impl Target {
+    pub fn has_switch_state(&self) -> bool {
+        ["on", "off", "mixed", "selected", "not selected"].contains(&self.state.as_str())
+    }
     pub fn is_button_or_link(&self) -> bool {
         !self.editable
             && !self.protected
@@ -188,22 +191,28 @@ impl Frame {
             .any(|e| e.label == target.label && e.rect == target.rect)
             && count(after) < count(self)
     }
-    /// The same control at the same place now reads differently. Pass the frames
-    /// as they were read: two different values can mask to the same text.
-    pub fn switched(&self, after: &Self, target: &Target) -> bool {
+    /// The new reading of a control that stayed in place and flipped. Only the
+    /// states the platform defines count: other value text, such as progress,
+    /// proves nothing. Pass the frames as they were read.
+    pub fn flipped<'a>(&self, after: &'a Self, target: &Target) -> Option<&'a str> {
         if after.restricted || after.source.contains("(partial)") {
-            return false;
+            return None;
         }
-        let Some(was) = self.find(&target.id).filter(|e| !e.state.is_empty()) else {
-            return false;
-        };
-        after.targets.iter().any(|now| {
-            now.role == was.role
-                && now.label == was.label
-                && now.rect == was.rect
-                && !now.state.is_empty()
-                && now.state != was.state
-        })
+        let was = self.find(&target.id).filter(|e| e.has_switch_state())?;
+        after
+            .targets
+            .iter()
+            .find(|now| {
+                now.role == was.role
+                    && now.label == was.label
+                    && now.rect == was.rect
+                    && now.has_switch_state()
+                    && now.state != was.state
+            })
+            .map(|now| now.state.as_str())
+    }
+    pub fn switched(&self, after: &Self, target: &Target) -> bool {
+        self.flipped(after, target).is_some()
     }
     pub fn find(&self, id: &str) -> Option<&Target> {
         self.targets.iter().find(|t| t.id == id)

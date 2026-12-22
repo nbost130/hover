@@ -42,6 +42,8 @@ struct TestWindow {
     result: bool,
     /// The control is a switch that stays put and reads "on" after input.
     toggle: bool,
+    /// The switch reads "on" once after input, then "off" again.
+    bounce: bool,
     reads: AtomicUsize,
 }
 impl DesktopDriver for TestWindow {
@@ -159,6 +161,7 @@ impl DesktopDriver for TestWindow {
                 state: match (self.toggle, sent) {
                     (false, _) => "",
                     (true, false) => "off",
+                    (true, true) if self.bounce && read > 0 => "off",
                     (true, true) => "on",
                 }
                 .into(),
@@ -416,6 +419,27 @@ async fn a_flipped_switch_confirms_a_click_but_turn_on_is_still_judged() {
         assert_eq!(lab.count(), 1, "{goal}");
         assert_eq!(lab.b.calls.load(SeqCst), votes, "{goal}");
     }
+}
+
+#[tokio::test]
+async fn a_switch_that_flips_back_never_confirms_a_click() {
+    let lab = Lab::new(
+        TestWindow {
+            toggle: true,
+            bounce: true,
+            role: Some("AXCheckBox"),
+            ..Default::default()
+        },
+        0,
+        false,
+    );
+    lab.rt.select_mode(Mode::Yolo, false).unwrap();
+    let result = lab
+        .rt
+        .run("req".into(), "Click Refresh Metrics".into(), Origin::Local)
+        .await;
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(lab.count(), 1);
 }
 
 #[tokio::test]

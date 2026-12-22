@@ -1859,6 +1859,10 @@ fn only_a_readable_change_at_the_same_control_counts_as_switched() {
     assert!(off.switched(&switch("Wi-Fi", "on"), &target));
     assert!(!off.switched(&off, &target));
     assert!(!off.switched(&switch("Wi-Fi", ""), &target));
+    // A value that is app text, not a state, proves nothing.
+    let busy = switch("Wi-Fi", "Syncing 10%");
+    assert!(!busy.switched(&switch("Wi-Fi", "Syncing 20%"), &busy.targets[0]));
+    assert!(!off.switched(&switch("Wi-Fi", "Syncing 10%"), &target));
     assert!(!switch("Wi-Fi", "").switched(&switch("Wi-Fi", "on"), &target));
     assert!(!off.switched(&switch("Bluetooth", "on"), &target));
     let mut moved = switch("Wi-Fi", "on");

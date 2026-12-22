@@ -3513,16 +3513,23 @@ impl Run<'_> {
                         || (!c.p.pixels
                             && !c.p.thumbnails
                             && next.is_some_and(|s| s.click_binding().is_some())));
+                // One frame can show a state the app then takes back.
+                let watch_switch = matches!(action.gesture, Gesture::Click)
+                    && action.target.has_switch_state();
                 let quick =
                     watch_button && verdict == Verdict::Allow && latest.observation_ms < 18.;
                 let schedule: &[u64] = if quick {
                     &[6, 18, 34, 62, 100, SETTLE_MS, 280]
-                } else if watch_button {
+                } else if watch_button || watch_switch {
                     &[18, 42, 72, 108, SETTLE_MS, 280]
                 } else {
                     &[18, 32, 80, 145]
                 };
                 let mut previous_scan = None;
+                let mut previous_flip = None;
+                let mut switched = false;
+                // A changed screen on which the switch has not settled.
+                let mut unsettled = None;
                 for &ms in schedule {
                     let wait = Duration::from_millis(ms)
                         .saturating_sub(start.elapsed())
@@ -3534,7 +3541,18 @@ impl Run<'_> {
                     let identity = after.content_identity();
                     if identity == content || (watch_button && after.source.contains("(partial)")) {
                         previous_scan = None;
+                        previous_flip = None;
+                        unsettled = None;
                         continue;
+                    }
+                    if watch_switch {
+                        let flip = latest.flipped(&after, &action.target).map(str::to_owned);
+                        switched = ms >= SETTLE_MS && flip.is_some() && flip == previous_flip;
+                        previous_flip = flip;
+                        if !switched {
+                            unsettled = Some(after);
+                            continue;
+                        }
                     }
                     if watch_button && !early_feedback(&f, &after, &action.target, next) {
                         let stable = previous_scan.as_ref() == Some(&identity);
@@ -3547,7 +3565,7 @@ impl Run<'_> {
                     break;
                 }
                 f.clocks.feedback = elapsed(start);
-                let Some(after) = feedback else {
+                let Some(after) = feedback.or(unsettled) else {
                     self.log(
                         "unverified",
                         &title,
@@ -3559,8 +3577,6 @@ impl Run<'_> {
                     bail!("Input sent once. No stable change verified.")
                 };
                 let gone = f.lost_target(&after, &action.target);
-                let switched = matches!(action.gesture, Gesture::Click)
-                    && latest.switched(&after, &action.target);
                 // "Click it" is done once it flips. "Turn it on" also depends on
                 // which way it went, so the model still judges that.
                 let judged = last
