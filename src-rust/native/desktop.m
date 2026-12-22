@@ -1252,10 +1252,22 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
         int count = 0;
         BOOL secure = NO;
         BOOL changed = NO;
+        // Each queued element's parent and nearest scroll area, kept beside the stack.
+        NSMutableArray *homes = [NSMutableArray arrayWithObject:@[ @0, @0 ]];
+        // The part of the window the current list or page is shown in.
+        CGRect clip = bounds;
+        NSMutableArray *clips = [NSMutableArray new];
+        BOOL unnamedRow = NO;
+        NSUInteger rowDepth = 0;
+        // Controls without a name, the text that may name them, and every switch.
+        NSMutableArray *unnamed = [NSMutableArray new], *captions = [NSMutableArray new],
+                       *toggles = [NSMutableArray new];
         CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
         while (stack.count > 0 && ++count <= 1800 && CFAbsoluteTimeGetCurrent() - start < .7) {
             id obj = stack.lastObject;
             [stack removeLastObject];
+            NSArray *home = homes.lastObject;
+            [homes removeLastObject];
             NSArray *v = readAttributes((__bridge AXUIElementRef)obj);
             if (v.count < 11) {
                 // A view may replace its children while the tree is being read.
@@ -1334,8 +1346,45 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                 } else if (![valText isEqual:label])
                     state = valText;
             }
-            if ([controls containsObject:role] && visible &&
-                !([v[7] isKindOfClass:NSNumber.class] && ![v[7] boolValue]) && (label.length || editable) &&
+            BOOL enabled = !([v[7] isKindOfClass:NSNumber.class] && ![v[7] boolValue]);
+            // Everything inside a row or scroll area is read before the stack
+            // shrinks below where it was when that element was taken off it.
+            while (clips.count && stack.count < [clips.lastObject[0] unsignedIntegerValue]) {
+                clip = [clips.lastObject[1] rectValue];
+                [clips removeLastObject];
+            }
+            if ([role isEqual:@"AXScrollArea"] && visible) {
+                [clips addObject:@[ @(stack.count), [NSValue valueWithRect:clip] ]];
+                clip = CGRectIntersection(clip, r);
+            }
+            BOOL shown = visible && CGRectContainsPoint(clip, CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r)));
+            // A row without a name of its own is known by the first text in it.
+            if ([role isEqual:@"AXRow"]) {
+                unnamedRow = visible && enabled && !label.length;
+                rowDepth = stack.count;
+            } else if (stack.count < rowDepth)
+                unnamedRow = NO;
+            else if (unnamedRow && [role isEqual:@"AXStaticText"] && label.length && shown) {
+                // Aim at the name. The middle of a half-hidden row may be covered.
+                if (targets.count < 240)
+                    [targets addObject:@{@"role" : @"AXRow", @"label" : label, @"rect" : box(r), @"editable" : @NO}];
+                unnamedRow = NO;
+            }
+            if (visible && toggles.count < 240 &&
+                ([stateful containsObject:role] || [role isEqual:@"AXPopUpButton"]))
+                [toggles addObject:box(r)];
+            if ([stateful containsObject:role] && shown && enabled && !label.length && unnamed.count < 60)
+                [unnamed addObject:@{
+                    @"role" : role,
+                    @"rect" : box(r),
+                    @"state" : state,
+                    @"switch" : @([role isEqual:@"AXSwitch"] || [validText(v[1]) isEqual:@"AXSwitch"]),
+                    @"parent" : home[0],
+                    @"area" : home[1]
+                }];
+            else if ([role isEqual:@"AXStaticText"] && label.length && shown && captions.count < 800)
+                [captions addObject:@{@"text" : label, @"rect" : box(r), @"parent" : home[0], @"area" : home[1]}];
+            if ([controls containsObject:role] && visible && enabled && (label.length || editable) &&
                 targets.count < 240) {
                 [targets addObject:@{
                     @"role" : role,
@@ -1352,9 +1401,12 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
                                           ![containerRoles containsObject:role] &&
                                           !CGRectIntersectsRect(cullBounds, r);
                 if (!offscreenLeafGroup) {
+                    NSArray *inner = @[ @(count), [role isEqual:@"AXScrollArea"] ? @(count) : home[1] ];
                     for (id child in [v[8] reverseObjectEnumerator]) {
-                        if (stack.count < 2200)
+                        if (stack.count < 2200) {
                             [stack addObject:child];
+                            [homes addObject:inner];
+                        }
                     }
                 }
             }
@@ -1367,6 +1419,9 @@ char *rd_ax(int pid, double x, double y, double w, double h, const char *expecte
             @"x_page":@{@"url":xURL,@"links":links,@"text":pageText,@"draft":@(draft),
                         @"post_engagement":postEngagement},
             @"spans" : spans,
+            @"unnamed" : unnamed,
+            @"captions" : captions,
+            @"toggles" : toggles,
             @"values" : values,
             @"secure" : @(secure),
             @"changed" : @(changed),
